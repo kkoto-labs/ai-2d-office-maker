@@ -13,9 +13,13 @@ import threading
 import time
 import uuid
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
+import eventlog
+import globalhooks
 import officeconfig
 import sessionscan
+import skills
 from statefile import load_state, state_lock, write_state
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -209,9 +213,12 @@ def relative_to_base(path):
 
 # 状態を書き出したいイベント。matcher が要るものだけ第2要素に持たせる。
 HOOK_EVENTS = [
-    ("SessionStart", None), ("UserPromptSubmit", None),
-    ("PreToolUse", "*"), ("PostToolUse", "*"),
-    ("Stop", None), ("SubagentStart", None), ("SubagentStop", None),
+    ("SessionStart", None), ("SessionEnd", None), ("UserPromptSubmit", None),
+    ("PreToolUse", "*"), ("PostToolUse", "*"), ("PostToolUseFailure", "*"),
+    ("PermissionRequest", "*"), ("PermissionDenied", "*"), ("Notification", None),
+    ("Stop", None), ("StopFailure", None), ("Interrupt", None),
+    ("SubagentStart", None), ("SubagentStop", None),
+    ("PreCompact", None), ("PostCompact", None), ("PostModelSwitch", None),
 ]
 
 
@@ -457,7 +464,8 @@ def guest_loop(interval=2.0):
     """
     while True:
         try:
-            guests = sessionscan.scan(exclude_sessions=managed_sessions())
+            guests, events = sessionscan.scan_with_events(exclude_sessions=managed_sessions())
+            eventlog.append(events)
             with state_lock(LOCK_PATH):
                 store = load_state(STATE_PATH)
                 if store.get("guests") != guests:
@@ -520,10 +528,92 @@ class Handler(SimpleHTTPRequestHandler):
     # ---- GET --------------------------------------------------------------
 
     def do_GET(self):
-        if self.path.split("?")[0] == "/api/office":
+        route = self.path.split("?")[0]
+        if route == "/api/office":
             self.handle_get_office()
             return
+        if route == "/api/events":
+            self.handle_get_events()
+            return
+        if route == "/api/skills":
+            self.handle_get_skills()
+            return
+        if route == "/api/monitor/global-hooks":
+            self.send_json(200, globalhooks.status())
+            return
         super().do_GET()
+
+    def handle_get_events(self):
+        """イベントの時系列を差分で返す。?since=<ミリ秒>&agent=<ID>&session=<ID>&limit=<件数>"""
+        query = parse_qs(urlparse(self.path).query)
+
+        def first(name):
+            values = query.get(name)
+            return values[0] if values else None
+
+        try:
+            since = int(first("since") or 0)
+            limit = max(1, min(int(first("limit") or 500), 2000))
+        except ValueError:
+            self.send_json(400, {"error": "since と limit は数値で指定してください。"})
+            return
+        events = eventlog.read_since(since, agent=first("agent"), session=first("session"),
+                                     limit=limit)
+        self.send_json(200, {"events": events, "now": int(time.time() * 1000)})
+
+    def handle_get_skills(self):
+        """セッションが認識しているスキルの一覧。?agent=<ID> か ?session=<ID>"""
+        query = parse_qs(urlparse(self.path).query)
+        agent_id = (query.get("agent") or [None])[0]
+        session_id = (query.get("session") or [None])[0]
+        try:
+            if agent_id:
+                cfg = officeconfig.load()
+                agent = officeconfig.agent_map(cfg).get(agent_id)
+                if not agent:
+                    self.send_json(404, {"error": f"エージェントがいません: {agent_id}"})
+                    return
+                paths = officeconfig.workspace_paths(cfg, agent)
+                cwd, add_dirs = (paths[0] if paths else BASE_DIR), paths[1:]
+            elif session_id:
+                guest = (load_state(STATE_PATH).get("guests") or {}).get(session_id)
+                if not guest or not guest.get("cwd"):
+                    self.send_json(404, {"error": "そのセッションはいまロビーにいません。"})
+                    return
+                # 管理外のセッションに --add-dir が渡されているかは外から分からない。
+                cwd, add_dirs = guest["cwd"], []
+            else:
+                self.send_json(400, {"error": "agent か session を指定してください。"})
+                return
+        except Exception as e:
+            self.send_json(500, {"error": f"読み込めません: {e}"})
+            return
+
+        found = skills.discover(cwd, add_dirs)
+        # 実際に使われたスキルは、時系列の Skill ツールの呼び出しから数える。
+        used = {}
+        for event in eventlog.read_since(0, agent=agent_id, session=session_id, limit=0):
+            if event.get("tool") == "Skill" and event.get("event") == "PreToolUse":
+                name = (event.get("summary") or "").partition(": ")[2].strip().lstrip("/")
+                if name:
+                    used[name] = used.get(name, 0) + 1
+        self.send_json(200, {"cwd": cwd, "add_dirs": add_dirs, "skills": found, "used": used})
+
+    def handle_global_hooks(self):
+        """全体フック（~/.claude/settings.json）の足し外し。{"enabled": true|false}"""
+        payload = self.read_json()
+        if not isinstance(payload.get("enabled"), bool):
+            self.send_json(400, {"error": "enabled を true か false で指定してください。"})
+            return
+        try:
+            if payload["enabled"]:
+                result = globalhooks.enable(HOOK_EVENTS)
+            else:
+                result = globalhooks.disable()
+        except (globalhooks.GlobalHooksError, OSError) as e:
+            self.send_json(500, {"error": str(e)})
+            return
+        self.send_json(200, result)
 
     def handle_get_office(self):
         """設定画面が必要とするものを一度にまとめて返す。"""
@@ -549,16 +639,37 @@ class Handler(SimpleHTTPRequestHandler):
             # ロビーのセッションと同じ場所かを比べるために解決済みの絶対パスも渡す。
             "workspace_paths": {key: officeconfig.workspace_path(cfg, key)
                                 for key in (cfg.get("workspaces") or {})},
+            # 監視の設定は office.json に無いこともあるので、既定値で埋めて渡す。
+            "monitor": officeconfig.monitor_settings(cfg),
         })
 
     # ---- POST -------------------------------------------------------------
 
+    def is_same_origin(self):
+        """書き込み系のAPIを、このオフィスの画面からの呼び出しに限る。
+
+        127.0.0.1 でしか待ち受けていなくても、ブラウザで開いた別のサイトから
+        localhost へPOSTを送らせることはできる（指示の実行や全体設定の書き換えに
+        つながる）。Host と Origin がこのサーバー自身であることを確かめる。
+        """
+        allowed = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}
+        if (self.headers.get("Host") or "") not in allowed:
+            return False
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True
+        return urlparse(origin).netloc in allowed
+
     def do_POST(self):
+        if not self.is_same_origin():
+            self.send_json(403, {"error": "このオフィスの画面以外からは操作できません。"})
+            return
         route = {
             "/instruct": self.handle_instruct,
             "/api/office": self.handle_save_office,
             "/api/pick-directory": self.handle_pick_directory,
             "/api/adopt": self.handle_adopt,
+            "/api/monitor/global-hooks": self.handle_global_hooks,
         }.get(self.path)
         if not route:
             self.send_json(404, {"error": "not found"})
