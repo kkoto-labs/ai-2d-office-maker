@@ -332,6 +332,8 @@ function deskUnitHtml(agent) {
         <span class="status-dot"></span>
         <span class="status-text">読み込み中...</span>
       </div>
+      <button type="button" class="skills-button" data-skills-agent="${escapeHtml(agent.id)}"
+        title="このキャラのセッションが認識しているスキル">🧩 スキル</button>
       <div class="subagents" id="subagents-${agent.id}"></div>
     </div>`;
 }
@@ -419,6 +421,13 @@ function renderGuests(guests) {
         ${contextGaugeHtml(guest.context)}
       </div>`;
     el.title = `${guest.cwd}\nセッション ${guest.short}`;
+    const skillsButton = document.createElement("button");
+    skillsButton.type = "button";
+    skillsButton.className = "guest-adopt";
+    skillsButton.textContent = "スキル";
+    skillsButton.dataset.skillsSession = guest.session;
+    skillsButton.dataset.skillsLabel = guest.folder;
+    el.appendChild(skillsButton);
     el.appendChild(adoptButton(guest));
     list.appendChild(el);
   }
@@ -1068,12 +1077,92 @@ function setupTimeline() {
 
 
 // --------------------------------------------------------------------------
+// スキル一覧
+// --------------------------------------------------------------------------
+
+const SKILL_SOURCE_ORDER = ["managed", "personal", "synced", "project", "added", "plugin"];
+
+async function openSkills(query, label) {
+  const modal = document.getElementById("skills-modal");
+  const body = document.getElementById("skills-body");
+  document.getElementById("skills-title").textContent = `${label} が認識しているスキル`;
+  body.innerHTML = `<p class="hint">読み込み中...</p>`;
+  modal.hidden = false;
+  try {
+    const res = await fetch(`/api/skills?${query}`, { cache: "no-store" });
+    const data = await res.json();
+    if (!res.ok) {
+      body.innerHTML = `<p class="warn">${escapeHtml(data.error || `読み込めません (${res.status})`)}</p>`;
+      return;
+    }
+    body.innerHTML = skillsHtml(data);
+  } catch (e) {
+    body.innerHTML = `<p class="warn">読み込めません: ${escapeHtml(e.message)}</p>`;
+  }
+}
+
+function skillsHtml(data) {
+  const used = data.used || {};
+  const usedCount = (s) => used[s.name] || used[s.invoke.slice(1)] || 0;
+  const groups = new Map();
+  for (const skill of data.skills) {
+    if (!groups.has(skill.source)) groups.set(skill.source, []);
+    groups.get(skill.source).push(skill);
+  }
+  const sections = SKILL_SOURCE_ORDER.filter((k) => groups.has(k)).map((source) => {
+    const items = groups.get(source);
+    const rows = items.map((s) => {
+      const count = usedCount(s);
+      const tags = [
+        s.kind === "command" ? `<span class="skill-tag">コマンド</span>` : "",
+        !s.model_invocable ? `<span class="skill-tag" title="Claudeは自分の判断では使わず、/名前 で呼んだときだけ動く">手動のみ</span>` : "",
+        count ? `<span class="skill-tag used">使用 ${count}回</span>` : "",
+      ].join("");
+      return `<li class="skill-row${count ? " used" : ""}" title="${escapeHtml(s.path)}">
+        <div class="skill-head"><code>${escapeHtml(s.invoke)}</code>${tags}</div>
+        ${s.description ? `<div class="skill-desc">${escapeHtml(s.description)}</div>` : ""}
+      </li>`;
+    }).join("");
+    return `<section class="skill-group"><h3>${escapeHtml(items[0].source_label)}（${items.length}）</h3>
+      <ul class="skill-list">${rows}</ul></section>`;
+  }).join("");
+  const dirs = [data.cwd, ...(data.add_dirs || [])].map((d) => `<code>${escapeHtml(d)}</code>`).join("、");
+  return `<p class="hint">作業フォルダ: ${dirs}。全${data.skills.length}件。</p>
+    ${sections || `<p class="hint">スキルは見つかりませんでした。</p>`}
+    <p class="hint">ファイルから組み立てた一覧です。Claude Code に組み込みのスキル（/doctor など）と、
+    サブフォルダを触ったときに読まれる入れ子のスキルは含みません。「使用」はこのオフィスが記録した呼び出し回数です。</p>`;
+}
+
+function setupSkills() {
+  const modal = document.getElementById("skills-modal");
+  const close = () => { modal.hidden = true; };
+  document.getElementById("skills-close").addEventListener("click", close);
+  modal.addEventListener("click", (e) => { if (e.target === modal) close(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.hidden) close(); });
+  document.addEventListener("click", (e) => {
+    const agentButton = e.target.closest("[data-skills-agent]");
+    if (agentButton) {
+      const id = agentButton.dataset.skillsAgent;
+      const agent = AGENTS.find((a) => a.id === id);
+      openSkills(`agent=${encodeURIComponent(id)}`, agent ? agent.name : id);
+      return;
+    }
+    const sessionButton = e.target.closest("[data-skills-session]");
+    if (sessionButton) {
+      openSkills(`session=${encodeURIComponent(sessionButton.dataset.skillsSession)}`,
+        `ロビー: ${sessionButton.dataset.skillsLabel}`);
+    }
+  });
+}
+
+// --------------------------------------------------------------------------
 // 起動
 // --------------------------------------------------------------------------
 
 async function init() {
   setupAdopt();
   setupQuestionModal();
+  setupSkills();
   try {
     await loadOffice();
   } catch (e) {

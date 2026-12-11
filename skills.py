@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""あるセッションの Claude が認識しているスキルを、ファイルから組み立てる。
+
+Claude Code はセッションの中でしか読み込み済みのスキルを教えてくれない（/skills）。
+外から見るために、Claude Code と同じ場所を同じ順で探す。
+読み込み元と優先順位は https://code.claude.com/docs/en/skills （2026-12-12確認）に合わせている。
+
+- 組織（managed）: 管理用設定フォルダの .claude/skills
+- 個人: ~/.claude/skills（claude.ai から同期されたものは ~/.claude/skills/synced）
+- プロジェクト: 作業フォルダから repo のルートまでの各 .claude/skills
+- 追加フォルダ: --add-dir で渡したフォルダの .claude/skills
+- プラグイン: 有効なプラグインの skills/（/プラグイン名:スキル名 で呼ぶ）
+- 旧来のコマンド: .claude/commands/*.md（同名のスキルがあればスキルが勝つ）
+
+同名のときは 組織 > 個人 > プロジェクト。追加フォルダの同名は /<フォルダ名>:<スキル名>。
+Claude Code に組み込みのスキル（/doctor など）はファイルが無いので出せない。
+サブフォルダに入れ子になったスキルは、そのフォルダを触ったときに初めて読まれるので数えない。
+"""
+import json
+import os
+import sys
+
+HOME_CLAUDE = os.path.join(os.path.expanduser("~"), ".claude")
+
+SOURCE_LABEL = {
+    "managed": "組織",
+    "personal": "個人",
+    "synced": "claude.ai 同期",
+    "project": "プロジェクト",
+    "added": "追加フォルダ",
+    "plugin": "プラグイン",
+}
+
+
+def managed_dir():
+    if sys.platform.startswith("win"):
+        return os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "ClaudeCode")
+    if sys.platform == "darwin":
+        return "/Library/Application Support/ClaudeCode"
+    return "/etc/claude-code"
+
+
+# --- SKILL.md の先頭（frontmatter）-------------------------------------------
+
+def read_frontmatter(path):
+    """先頭の --- で囲まれた部分から、一覧に要る値だけを読む。
+
+    依存を増やさないため YAML ライブラリは使わず、1行の「キー: 値」と、
+    「キー: >」「キー: |」で始まる複数行の値だけを扱う。読めなければ空。
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read(16 * 1024)
+    except (OSError, UnicodeDecodeError):
+        return {}
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    fields = {}
+    key = None
+    block = []
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if key and (line.startswith(" ") or line.startswith("\t") or not line.strip()):
+            block.append(line.strip())
+            continue
+        if key:
+            fields[key] = " ".join(b for b in block if b)
+            key, block = None, []
+        if ":" not in line or line.startswith(" "):
+            continue
+        name, _, value = line.partition(":")
+        name, value = name.strip(), value.strip()
+        if value in (">", "|", ">-", "|-"):
+            key, block = name, []
+            continue
+        fields[name] = _unquote(value)
+    if key:
+        fields[key] = " ".join(b for b in block if b)
+    return fields
+
+
+def _unquote(value):
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def _flag(value, default):
+    if value is None or value == "":
+        return default
+    return str(value).strip().lower() in ("true", "yes", "1")
+
+
+def _entry(name, invoke, path, source, kind, fields, origin=""):
+    return {
+        "name": name,
+        "invoke": invoke,
+        "description": (fields.get("description") or fields.get("when_to_use") or "")[:300],
+        "source": source,
+        "source_label": SOURCE_LABEL.get(source, source),
+        "kind": kind,  # "skill" / "command"
+        "path": path,
+        "origin": origin,
+        # Claude が自分の判断で使えるか（false なら /名前 で呼んだときだけ）
+        "model_invocable": not _flag(fields.get("disable-model-invocation"), False),
+        "user_invocable": _flag(fields.get("user-invocable"), True),
+    }
+
+
+# --- 探す ---------------------------------------------------------------------
+
+def _skills_in(skills_dir, source, origin=""):
+    """skills_dir/<名前>/SKILL.md を集める。"""
+    found = []
+    try:
+        names = sorted(os.listdir(skills_dir))
+    except OSError:
+        return found
+    for name in names:
+        path = os.path.join(skills_dir, name, "SKILL.md")
+        if not os.path.isfile(path):
+            continue
+        fields = read_frontmatter(path)
+        found.append(_entry(name, f"/{name}", path, source, "skill", fields, origin))
+    return found
+
+
+def _commands_in(commands_dir, source, origin=""):
+    """旧来の .claude/commands/**.md。サブフォルダは コロン区切りの名前になる。"""
+    found = []
+    if not os.path.isdir(commands_dir):
+        return found
+    for root, dirs, files in os.walk(commands_dir):
+        dirs.sort()
+        for filename in sorted(files):
+            if not filename.endswith(".md"):
+                continue
+            path = os.path.join(root, filename)
+            rel = os.path.relpath(path, commands_dir)[: -len(".md")]
+            name = rel.replace(os.sep, ":").replace("/", ":")
+            fields = read_frontmatter(path)
+            found.append(_entry(name, f"/{name}", path, source, "command", fields, origin))
+    return found
+
+
+def project_dirs(cwd):
+    """作業フォルダから repo のルート（.git のあるフォルダ）までを、近い順に返す。"""
+    dirs = []
+    current = os.path.abspath(cwd)
+    while True:
+        dirs.append(current)
+        if os.path.exists(os.path.join(current, ".git")):
+            break
+        parent = os.path.dirname(current)
+        if parent == current:
+            # repo の外で動いているときは作業フォルダだけを見る。
+            return dirs[:1]
+        current = parent
+    return dirs
+
+
+def _settings_files(cwd):
+    files = [os.path.join(HOME_CLAUDE, "settings.json")]
+    if cwd:
+        root = project_dirs(cwd)[-1]
+        files += [os.path.join(root, ".claude", "settings.json"),
+                  os.path.join(root, ".claude", "settings.local.json")]
+    return files
+
+
+def enabled_plugins(cwd):
+    """settings の enabledPlugins を重ねて、有効なプラグイン名（name@marketplace）を返す。
+
+    どこにも書かれていなければ None（= インストール済みはすべて有効とみなす）。
+    """
+    merged = None
+    for path in _settings_files(cwd):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        value = data.get("enabledPlugins") if isinstance(data, dict) else None
+        if isinstance(value, dict):
+            merged = merged or {}
+            merged.update(value)
+    if merged is None:
+        return None
+    return {k for k, v in merged.items() if v}
+
+
+def installed_plugins(plugins_dir=None):
+    """installed_plugins.json から (プラグインID, インストール先) を返す。
+
+    形式は公開仕様ではないので、知っている2通り（plugins が dict か list か）だけを読み、
+    それ以外は空として扱う。
+    """
+    plugins_dir = plugins_dir or os.path.join(HOME_CLAUDE, "plugins")
+    try:
+        with open(os.path.join(plugins_dir, "installed_plugins.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    result = []
+    if isinstance(plugins, dict):
+        for plugin_id, installs in plugins.items():
+            installs = installs if isinstance(installs, list) else [installs]
+            for install in installs:
+                if isinstance(install, dict) and install.get("installPath"):
+                    result.append((plugin_id, install["installPath"]))
+                    break
+    elif isinstance(plugins, list):
+        for install in plugins:
+            if isinstance(install, dict) and install.get("installPath"):
+                result.append((install.get("id") or install.get("name") or "", install["installPath"]))
+    return result
+
+
+def discover(cwd, add_dirs=(), plugins_dir=None):
+    """cwd で動くセッションが認識しているスキルを、呼び出し名の順に返す。"""
+    by_name = {}
+    ordered = []
+
+    def offer(entry, namespace_on_clash=None):
+        name = entry["invoke"]
+        current = by_name.get(name)
+        if current is None:
+            by_name[name] = entry
+            ordered.append(entry)
+            return
+        # 同名のスキルとコマンドならスキルが勝つ。
+        if current["kind"] == "command" and entry["kind"] == "skill":
+            ordered[ordered.index(current)] = entry
+            by_name[name] = entry
+            return
+        if namespace_on_clash:
+            renamed = {**entry, "invoke": f"/{namespace_on_clash}:{entry['name']}"}
+            if renamed["invoke"] not in by_name:
+                by_name[renamed["invoke"]] = renamed
+                ordered.append(renamed)
+        # それ以外は先に見つかった（優先度の高い）ほうが残る。
+
+    managed = os.path.join(managed_dir(), ".claude")
+    for entry in _skills_in(os.path.join(managed, "skills"), "managed"):
+        offer(entry)
+
+    personal = HOME_CLAUDE
+    for entry in _skills_in(os.path.join(personal, "skills"), "personal"):
+        if entry["name"] != "synced":
+            offer(entry)
+
+    if cwd:
+        for directory in project_dirs(cwd):
+            for entry in _skills_in(os.path.join(directory, ".claude", "skills"), "project",
+                                    origin=directory):
+                offer(entry)
+
+    for directory in add_dirs or ():
+        label = os.path.basename(os.path.normpath(directory))
+        for entry in _skills_in(os.path.join(directory, ".claude", "skills"), "added",
+                                origin=directory):
+            offer(entry, namespace_on_clash=label)
+
+    enabled = enabled_plugins(cwd)
+    for plugin_id, install_path in installed_plugins(plugins_dir):
+        if enabled is not None and plugin_id not in enabled:
+            continue
+        plugin_name = plugin_id.split("@", 1)[0]
+        for entry in _skills_in(os.path.join(install_path, "skills"), "plugin", origin=plugin_id):
+            entry["invoke"] = f"/{plugin_name}:{entry['name']}"
+            offer(entry)
+
+    for entry in _commands_in(os.path.join(personal, "commands"), "personal"):
+        offer(entry)
+    if cwd:
+        for directory in project_dirs(cwd):
+            for entry in _commands_in(os.path.join(directory, ".claude", "commands"), "project",
+                                      origin=directory):
+                offer(entry)
+    for directory in add_dirs or ():
+        for entry in _commands_in(os.path.join(directory, ".claude", "commands"), "added",
+                                  origin=directory):
+            offer(entry)
+
+    # 同期スキルは手元のスキルやコマンドに名前を譲り、そのときは /anthropic-skills:名前 になる。
+    for entry in _skills_in(os.path.join(personal, "skills", "synced"), "synced"):
+        offer(entry, namespace_on_clash="anthropic-skills")
+
+    return sorted(ordered, key=lambda e: e["invoke"])

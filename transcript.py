@@ -131,6 +131,7 @@ TOOL_INPUT_KEY = {
     "Grep": "pattern", "Glob": "pattern",
     "WebSearch": "query", "WebFetch": "url",
     "Agent": "description", "Task": "description",
+    "Skill": "skill",
 }
 
 # 権限による拒否のとき、tool_result の本文に現れる言い回し。

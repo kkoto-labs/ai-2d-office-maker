@@ -1491,3 +1491,32 @@ a.topbar-button { text-decoration: none; display: inline-block; }
 .tl-empty { color: #6c7686; padding: 6px 2px; }
 
 label.check { display: flex; gap: 8px; align-items: center; font-size: 13px; color: #dbe2ec; margin: 6px 0; }
+
+/* スキル一覧 */
+.skills-button {
+  margin-top: 4px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: #a9b4c4;
+  background: #161c24;
+  border: 1px solid #2b3340;
+  border-radius: 10px;
+  cursor: pointer;
+}
+.skills-button:hover { color: #dbe2ec; background: #1d2530; }
+.skills-body { padding: 14px 18px; max-height: 70vh; overflow-y: auto; }
+.skill-group h3 { font-size: 13px; color: #8b93a3; margin: 14px 0 6px; }
+.skill-list { list-style: none; margin: 0; padding: 0; }
+.skill-row { padding: 6px 8px; border-bottom: 1px solid #1d232c; }
+.skill-row.used { background: #15221a; }
+.skill-head { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.skill-head code { color: #9fd3ff; font-size: 13px; }
+.skill-desc { font-size: 12px; color: #a9b4c4; margin-top: 2px; line-height: 1.5; }
+.skill-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: #232b36;
+  color: #a9b4c4;
+}
+.skill-tag.used { background: #1f4d31; color: #b6f0c9; }
