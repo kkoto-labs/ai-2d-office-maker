@@ -17,6 +17,14 @@ LOCK_PATH = STATE_PATH + ".lock"
 # 共有ヘルパーを import できるようリポジトリルートを明示的に通す。
 sys.path.insert(0, BASE_DIR)
 from statefile import load_state, state_lock, write_state  # noqa: E402
+import eventlog  # noqa: E402
+import transcript  # noqa: E402
+
+# ~/.claude/settings.json に足した全体フック（任意）から呼ばれたときの目印。
+# オフィスのセッションは --settings のフックでも呼ばれるので、二重に数えない。
+GLOBAL_FLAG = "--office-monitor"
+HOOKED_DIR = os.path.join(BASE_DIR, "state", "hooked_sessions")
+DEFAULT_CONTEXT_LIMIT = 200_000
 
 # 設定が読めなくてもフックは落とさない。ここで例外を投げると、
 # セッション中のあらゆるツール実行が巻き添えで失敗するため。
@@ -144,7 +152,17 @@ def tool_detail(tool_name, tool_input):
     return tool_name or ""
 
 
+NOTIFICATION_LABEL = {
+    "permission_prompt": "権限の確認待ち",
+    "idle_prompt": "入力待ち",
+    "agent_needs_input": "入力待ち",
+    "elicitation_dialog": "入力待ち（MCP）",
+    "elicitation_url_dialog": "入力待ち（MCP）",
+}
+
+
 def build_update(data):
+    """フックの入力から (状態, 説明, 動き) を決める。状態を変えないイベントは None。"""
     event = data.get("hook_event_name", "")
     tool_name = data.get("tool_name", "")
     tool_input = data.get("tool_input", {})
@@ -152,6 +170,8 @@ def build_update(data):
 
     if event == "SessionStart":
         return "idle", "出社しました", "rest"
+    if event == "SessionEnd":
+        return "offline", "退勤しました", "rest"
     if event == "UserPromptSubmit":
         return "thinking", f"社長の指示を検討中: {prompt[:30]}", "think"
     # 他部署への相談は、ツール名を頭に付けず状態も分ける。
@@ -167,6 +187,27 @@ def build_update(data):
         if consulting:
             return "working", f"{consulting}から回答を受領", "consult"
         return "working", f"{tool_name} 完了", tool_activity(tool_name, tool_input)
+    if event == "PostToolUseFailure":
+        if data.get("is_interrupt"):
+            return "idle", f"{tool_name} を中断しました", "rest"
+        return "error", f"{tool_name} 失敗: {first_line(data.get('error'))}", "error"
+    if event == "PermissionRequest":
+        return "waiting", f"権限の確認待ち: {tool_name}: {tool_detail(tool_name, tool_input)}", "wait"
+    if event == "PermissionDenied":
+        return "blocked", f"拒否されました: {tool_name}: {tool_detail(tool_name, tool_input)}", "blocked"
+    if event == "Notification":
+        label = NOTIFICATION_LABEL.get(data.get("notification_type"))
+        if label:
+            return "waiting", f"{label}: {data.get('message', '')}"[:80], "wait"
+        return None, None, None
+    if event == "StopFailure":
+        return "error", f"APIエラーで停止: {data.get('error', '')}", "error"
+    if event == "Interrupt":
+        return "idle", "中断されました", "rest"
+    if event == "PreCompact":
+        return "compacting", f"会話を整理中（{data.get('trigger', '')}）", "compact"
+    if event == "PostCompact":
+        return "working", "会話の整理が終わりました", "think"
     if event == "Stop":
         return "reporting", "社長へ報告中", "report"
     if event == "SubagentStart":
@@ -176,16 +217,101 @@ def build_update(data):
     return None, None, None
 
 
+def first_line(text):
+    for line in str(text or "").splitlines():
+        if line.strip():
+            return line.strip()[:60]
+    return ""
+
+
+def event_record(data, agent_id, source):
+    """フックの入力を eventlog の1行にする。"""
+    event = data.get("hook_event_name", "")
+    tool_name = data.get("tool_name") or None
+    tool_input = data.get("tool_input") or {}
+    _, detail, _ = build_update(data)
+    summary = detail
+    if tool_name and event in ("PreToolUse", "PermissionRequest", "PermissionDenied"):
+        summary = transcript.tool_summary(tool_name, tool_input)
+    extra = (data.get("error") or data.get("reason") or data.get("trigger")
+             or data.get("message") or data.get("error_details"))
+    if event == "PostModelSwitch":
+        summary = f"モデル切替: {data.get('from_model', '?')} → {data.get('to_model', '?')}"
+        extra = data.get("source")
+    if event == "UserPromptSubmit":
+        summary = data.get("prompt", "")
+    if event == "Stop":
+        summary = data.get("last_assistant_message") or "応答しました"
+    return eventlog.make_record(
+        event=event, source=source, agent=agent_id, session_id=data.get("session_id"),
+        tool_name=tool_name, tool_use_id=data.get("tool_use_id"),
+        summary=summary or event, extra=extra,
+        agent_type=data.get("agent_type"), subagent_id=data.get("agent_id"),
+        notification_type=data.get("notification_type"),
+        duration_ms=data.get("duration_ms"),
+    )
+
+
+def note_hooked_session(data, state, detail):
+    """全体フックで見えた管理外セッションの最新状態を控える。
+
+    sessionscan はこれがあるセッションを「フックで見えている」とみなし、
+    会話ログからの推定をやめてこちらの状態を使う。
+    """
+    session_id = data.get("session_id")
+    if not session_id or not all(c.isalnum() or c == "-" for c in session_id):
+        return
+    try:
+        os.makedirs(HOOKED_DIR, exist_ok=True)
+        path = os.path.join(HOOKED_DIR, f"{session_id}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"state": state, "detail": detail,
+                       "updated_at": datetime.now().timestamp()}, f, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def context_settings():
+    try:
+        import officeconfig
+        monitor = officeconfig.monitor_settings(officeconfig.load())
+        return int(monitor.get("context_limit") or DEFAULT_CONTEXT_LIMIT)
+    except Exception:
+        return DEFAULT_CONTEXT_LIMIT
+
+
 def main():
     data = load_stdin()
+    from_global = GLOBAL_FLAG in sys.argv[1:]
     agent_id = resolve_agent(data)
+    event = data.get("hook_event_name", "")
+    state, detail, activity = build_update(data)
+
+    if from_global:
+        if agent_id is not None:
+            # オフィスのセッション。--settings のフックが同じイベントを書くので何もしない。
+            return
+        # 管理外のセッション。キャラは無いので、時系列とロビーの状態だけを残す。
+        eventlog.append(event_record(data, None, "hook"))
+        if state is not None:
+            note_hooked_session(data, state, detail)
+        return
+
     if agent_id is None:
         # このオフィスと関係のないセッション。誰の状態も書き換えない。
         return
 
-    event = data.get("hook_event_name", "")
-    state, detail, activity = build_update(data)
-    if state is None:
+    eventlog.append(event_record(data, agent_id, "office"))
+
+    # コンテキスト量は会話ログにしか無い。読むのは区切りの良いときだけにする。
+    usage = None
+    if event in ("Stop", "PostToolUse", "PostCompact", "SessionStart"):
+        tokens, model = transcript.context_usage(data.get("transcript_path"))
+        if tokens is not None:
+            usage = {"tokens": tokens, "model": model,
+                     "limit": transcript.context_limit(model, context_settings())}
+
+    if state is None and usage is None and event != "PostModelSwitch":
         return
 
     meta = AGENT_REGISTRY.get(agent_id, FALLBACK_META)
@@ -196,21 +322,37 @@ def main():
         now = datetime.now()
         agent = agents.setdefault(agent_id, {**meta, "log": []})
         agent.update(meta)
-        agent["state"] = state
-        agent["detail"] = detail
-        agent["activity"] = activity
-        agent["updated_at"] = now.timestamp()
+        if usage is not None:
+            agent["context"] = usage
+        if event == "PostModelSwitch" and data.get("to_model"):
+            agent["model"] = data.get("to_model")
+        if event == "PreCompact":
+            agent["compactions"] = agent.get("compactions", 0) + 1
 
-        active = agent.setdefault("active_subagents", [])
-        if event == "SubagentStart":
-            active.append({"id": data.get("agent_id", ""), "type": data.get("agent_type", "agent")})
-        elif event == "SubagentStop":
-            stopped_id = data.get("agent_id", "")
-            agent["active_subagents"] = [a for a in active if a.get("id") != stopped_id]
+        if state is not None:
+            agent["state"] = state
+            agent["detail"] = detail
+            agent["activity"] = activity
+            agent["updated_at"] = now.timestamp()
+            if event == "PreToolUse":
+                agent["current_tool"] = data.get("tool_name", "")
+            elif event in ("PostToolUse", "PostToolUseFailure", "Stop", "StopFailure",
+                           "Interrupt", "SessionEnd"):
+                agent["current_tool"] = ""
 
-        log = agent.setdefault("log", [])
-        log.append({"time": now.strftime("%H:%M:%S"), "state": state, "detail": detail})
-        del log[:-MAX_LOG]
+            active = agent.setdefault("active_subagents", [])
+            if event == "SubagentStart":
+                active.append({"id": data.get("agent_id", ""), "type": data.get("agent_type", "agent")})
+            elif event == "SubagentStop":
+                stopped_id = data.get("agent_id", "")
+                agent["active_subagents"] = [a for a in active if a.get("id") != stopped_id]
+            elif event in ("Stop", "StopFailure", "Interrupt", "SessionEnd"):
+                # 親が止まったら部下も残らない。Stop の前に SubagentStop が来ない経路の取りこぼし対策。
+                agent["active_subagents"] = []
+
+            log = agent.setdefault("log", [])
+            log.append({"time": now.strftime("%H:%M:%S"), "state": state, "detail": detail})
+            del log[:-MAX_LOG]
 
         write_state(STATE_PATH, store)
 

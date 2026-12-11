@@ -1,5 +1,5 @@
 const POLL_MS = 1000;
-const STALE_MS = 90 * 1000;
+const EVENTS_POLL_MS = 2000;
 const REPORT_DECAY_MS = 4000;
 // 選択欄の「新しく作る」を表す値。実在のキーと衝突しない綴りにしてある。
 const NEW_VALUE = "__new__";
@@ -10,7 +10,26 @@ const STATE_LABEL = {
   working: "作業中",
   consulting: "相談中",
   reporting: "報告中",
+  compacting: "整理中",
+  waiting: "確認待ち",
+  blocked: "拒否",
+  error: "エラー",
+  stalled: "無反応",
+  offline: "退勤",
 };
+
+// 人が見るべき状態。要対応バー・タブの印・通知の対象になる。
+const ATTENTION_STATES = new Set(["waiting", "blocked", "error", "stalled"]);
+// 時間が経っても勝手に消さない状態。人が対処するか、次の動きがあるまで残す。
+const STICKY_STATES = new Set(["waiting", "blocked", "error", "offline", "idle"]);
+// コマンドの実行中は長くかかってよいので、無反応の閾値を別に持つ。
+const RUN_TOOLS = new Set(["Bash", "PowerShell"]);
+
+const MONITOR_DEFAULTS = { stall_minutes: 5, stall_run_minutes: 15, desktop_notify: false, context_limit: 200000 };
+
+function monitorSettings() {
+  return { ...MONITOR_DEFAULTS, ...((office && office.monitor) || {}) };
+}
 
 /** 生のstateから、実際に画面へ出す状態を求める。
  *
@@ -23,9 +42,16 @@ function displayState(data) {
   let detail = data.detail || (data.queue_len > 0 ? "指示を受け取りました" : "");
   if (!data.state && data.queue_len > 0) state = "thinking";
 
-  if (state !== "idle" && ageMs > STALE_MS) {
-    state = "idle";
-    detail = "応答待ち";
+  // 動いているはずなのに状態が変わらないものは「無反応」として知らせる。
+  // 以前は90秒で黙って待機中に戻していたため、止まっていても気づけなかった。
+  if (!STICKY_STATES.has(state) && state !== "reporting") {
+    const m = monitorSettings();
+    const running = RUN_TOOLS.has(data.current_tool) || data.activity === "run";
+    const limitMs = (running ? m.stall_run_minutes : m.stall_minutes) * 60 * 1000;
+    if (ageMs > limitMs) {
+      detail = `${Math.floor(ageMs / 60000)}分動きがありません: ${detail}`;
+      state = "stalled";
+    }
   }
   if (state === "reporting" && ageMs > REPORT_DECAY_MS) {
     state = "idle";
@@ -43,7 +69,6 @@ let SUBAGENT_SPRITE = {};
 
 let office = null;
 
-const lastRenderedLogKey = {};
 const lastRenderedSubagentKey = {};
 const lastRenderedGuestKey = {};
 // ワークスペースごとに、最後に描いた回答の時刻を覚える。
@@ -233,6 +258,10 @@ function updateWorkspaceTabs() {
       return !!data && displayState(data).state !== "idle";
     });
     tab.classList.toggle("busy", busy);
+    tab.classList.toggle("attention", members.some((a) => {
+      const data = lastAgentData[a.id];
+      return !!data && ATTENTION_STATES.has(displayState(data).state);
+    }));
 
     const latest = latestReportAt(key);
     if (key === activeWorkspace) seenReportAt[key] = latest;
@@ -313,6 +342,7 @@ async function poll() {
     const data = await res.json();
     render(data.agents || {});
     renderGuests(data.guests || {});
+    renderAttention(data.agents || {}, data.guests || {});
   } catch (e) {
     // state file not available yet; keep last rendered view
   } finally {
@@ -322,7 +352,6 @@ async function poll() {
 
 function render(agentsData) {
   lastAgentData = agentsData;
-  const mergedLog = [];
   // 回答はワークスペースごとに出す。指示を出した場所で答えが返るほうが追える。
   const latestByWorkspace = new Map();
 
@@ -332,10 +361,6 @@ function render(agentsData) {
     const data = agentsData[agent.id] || { state: "idle", detail: "未出社", updated_at: 0 };
     renderAgent(agent, data);
     if (!agentsData[agent.id]) continue;
-
-    for (const item of data.log || []) {
-      mergedLog.push({ ...item, name: agent.name, agentId: agent.id });
-    }
     if (data.last_report) {
       const key = (agent.workspaces || [])[0] || "";
       const current = latestByWorkspace.get(key);
@@ -348,8 +373,6 @@ function render(agentsData) {
     }
   }
 
-  mergedLog.sort((a, b) => (a.time > b.time ? 1 : a.time < b.time ? -1 : 0));
-  renderLog(mergedLog);
   for (const [key, report] of latestByWorkspace) renderReport(key, report);
   updateWorkspaceTabs();
 }
@@ -378,7 +401,7 @@ function renderGuests(guests) {
   }
 
   // 中身が変わったときだけ描き直す。毎秒作り直すとアニメーションが途切れる。
-  const key = entries.map((g) => `${g.session}:${g.state}:${g.detail}`).sort().join("|");
+  const key = entries.map((g) => `${g.session}:${g.state}:${g.detail}:${contextPercent(g.context)}`).sort().join("|");
   if (lastRenderedGuestKey.key === key) return;
   lastRenderedGuestKey.key = key;
 
@@ -387,12 +410,13 @@ function renderGuests(guests) {
   list.innerHTML = "";
   for (const guest of entries) {
     const el = document.createElement("div");
-    el.className = `guest ${guest.state}`;
+    el.className = `guest ${guest.state}${ATTENTION_STATES.has(guest.state) ? " attention" : ""}`;
     el.innerHTML = `
       <div class="guest-sprite" style="background-image: url('assets/characters/${guestSprite(guest.session)}')"></div>
       <div class="guest-text">
         <span class="guest-name">${escapeHtml(guest.folder)}</span>
         <span class="guest-detail">${escapeHtml(STATE_LABEL[guest.state] || guest.state)}・${escapeHtml(guest.detail)}</span>
+        ${contextGaugeHtml(guest.context)}
       </div>`;
     el.title = `${guest.cwd}\nセッション ${guest.short}`;
     el.appendChild(adoptButton(guest));
@@ -667,12 +691,15 @@ function renderAgent(agent, data) {
 
   bubbleEl.textContent = detail;
   bubbleEl.classList.toggle("show",
-    state === "working" || state === "consulting" || state === "reporting");
+    state === "working" || state === "consulting" || state === "reporting"
+    || state === "compacting" || ATTENTION_STATES.has(state));
 
   statusEl.className = `status-badge ${state}`;
   let statusText = STATE_LABEL[state] || state;
   if (data.queue_len > 0) statusText += ` (待ち${data.queue_len}件)`;
   statusEl.querySelector(".status-text").textContent = statusText;
+  charEl.classList.toggle("attention", ATTENTION_STATES.has(state));
+  renderContext(agent.id, data);
 
   renderSubagents(agent.id, data.active_subagents || []);
 }
@@ -818,43 +845,233 @@ function renderMarkdown(raw) {
   return html;
 }
 
-function renderLog(mergedLog) {
-  if (!mergedLog.length) return;
-  const latest = mergedLog[mergedLog.length - 1];
-  const key = latest.time + latest.agentId + latest.detail;
-  if (lastRenderedLogKey.key === key) return;
-  lastRenderedLogKey.key = key;
+// --------------------------------------------------------------------------
+// コンテキストのゲージ
+// --------------------------------------------------------------------------
 
-  const latestEl = document.getElementById("log-latest");
-  latestEl.innerHTML = `<span class="log-time">${latest.time}</span><span class="log-dept">[${escapeHtml(latest.name)}]</span><span class="log-detail">${escapeHtml(latest.detail)}</span>`;
+function contextPercent(context) {
+  if (!context || !context.tokens) return null;
+  const limit = context.limit || monitorSettings().context_limit;
+  return Math.min(100, Math.round((context.tokens / limit) * 100));
+}
 
-  const listEl = document.getElementById("log-list");
-  listEl.innerHTML = "";
-  for (let i = mergedLog.length - 1; i >= 0; i--) {
-    const item = mergedLog[i];
-    const li = document.createElement("li");
-    li.innerHTML = `<span class="log-time">${item.time}</span><span class="log-dept">[${escapeHtml(item.name)}]</span><span class="log-detail">${escapeHtml(item.detail)}</span>`;
-    listEl.appendChild(li);
+function contextGaugeHtml(context) {
+  const pct = contextPercent(context);
+  if (pct === null) return "";
+  const level = pct >= 85 ? "high" : pct >= 60 ? "mid" : "low";
+  const title = `コンテキスト ${context.tokens.toLocaleString()} / ${(context.limit || 0).toLocaleString()} トークン`
+    + (context.model ? `（${context.model}）` : "");
+  return `<div class="ctx-gauge ${level}" title="${escapeHtml(title)}">
+    <div class="ctx-fill" style="width:${pct}%"></div><span class="ctx-label">${pct}%</span></div>`;
+}
+
+const lastRenderedContextKey = {};
+
+function renderContext(agentId, data) {
+  const statusEl = document.getElementById(`status-${agentId}`);
+  if (!statusEl) return;
+  const compactions = data.compactions || 0;
+  const key = `${contextPercent(data.context)}:${compactions}:${data.model || ""}`;
+  if (lastRenderedContextKey[agentId] === key) return;
+  lastRenderedContextKey[agentId] = key;
+
+  let el = document.getElementById(`ctx-${agentId}`);
+  if (!el) {
+    el = document.createElement("div");
+    el.id = `ctx-${agentId}`;
+    el.className = "ctx-wrap";
+    statusEl.insertAdjacentElement("afterend", el);
+  }
+  const notes = [];
+  if (compactions) notes.push(`圧縮${compactions}回`);
+  if (data.model) notes.push(data.model);
+  el.innerHTML = contextGaugeHtml(data.context)
+    + (notes.length ? `<div class="ctx-note">${escapeHtml(notes.join("・"))}</div>` : "");
+}
+
+// --------------------------------------------------------------------------
+// 要対応バー
+// --------------------------------------------------------------------------
+
+let notifiedAttention = new Set();
+
+function renderAttention(agentsData, guests) {
+  const items = [];
+  for (const agent of AGENTS) {
+    const data = agentsData[agent.id];
+    if (!data) continue;
+    const { state, detail } = displayState(data);
+    if (ATTENTION_STATES.has(state)) {
+      items.push({ key: `a:${agent.id}:${state}`, kind: state, name: agent.name, detail,
+                   workspace: workspaceOf(agent) });
+    }
+  }
+  for (const guest of Object.values(guests)) {
+    if (ATTENTION_STATES.has(guest.state)) {
+      items.push({ key: `g:${guest.session}:${guest.state}`, kind: guest.state,
+                   name: `ロビー: ${guest.folder}`, detail: guest.detail, workspace: null });
+    }
+  }
+
+  const bar = document.getElementById("attention-bar");
+  bar.hidden = items.length === 0;
+  document.title = items.length ? `(${items.length}) AI見える化オフィス` : "AI見える化オフィス";
+
+  const list = bar.querySelector(".attention-list");
+  const key = items.map((i) => `${i.key}:${i.detail}`).join("|");
+  if (bar.dataset.key !== key) {
+    bar.dataset.key = key;
+    bar.querySelector(".attention-count").textContent = `要対応 ${items.length}件`;
+    list.innerHTML = "";
+    for (const item of items) {
+      const el = document.createElement("button");
+      el.type = "button";
+      el.className = `attention-item ${item.kind}`;
+      el.innerHTML = `<span class="attention-kind">${escapeHtml(STATE_LABEL[item.kind])}</span>
+        <span class="attention-name">${escapeHtml(item.name)}</span>
+        <span class="attention-detail">${escapeHtml(item.detail)}</span>`;
+      el.addEventListener("click", () => {
+        if (item.workspace !== null) selectWorkspace(item.workspace);
+        else document.getElementById("lobby").scrollIntoView({ behavior: "smooth" });
+      });
+      list.appendChild(el);
+    }
+  }
+  notifyAttention(items);
+}
+
+function notifyAttention(items) {
+  const current = new Set(items.map((i) => i.key));
+  const fresh = items.filter((i) => !notifiedAttention.has(i.key));
+  notifiedAttention = current;
+  if (!fresh.length || !monitorSettings().desktop_notify) return;
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  for (const item of fresh.slice(0, 3)) {
+    new Notification(`${STATE_LABEL[item.kind]}: ${item.name}`, { body: item.detail, tag: item.key });
   }
 }
 
-
 // --------------------------------------------------------------------------
-// 指示ボックス / ログ
+// タイムライン
 // --------------------------------------------------------------------------
 
-function setupLogToggle() {
-  const toggle = document.getElementById("log-toggle");
-  const list = document.getElementById("log-list");
-  toggle.addEventListener("click", () => {
-    const expanded = list.classList.toggle("expanded");
-    toggle.textContent = expanded ? "▲ 閉じる" : "▼ すべて表示";
-    toggle.setAttribute("aria-expanded", String(expanded));
-  });
+const KIND_LABEL = {
+  prompt: "指示", tool: "ツール", error: "失敗", blocked: "拒否", waiting: "確認待ち",
+  stop: "応答", subagent: "部下", compact: "圧縮", model: "モデル", session: "セッション", info: "通知",
+};
+const KIND_ICON = {
+  prompt: "💬", tool: "🔧", error: "❗", blocked: "✋", waiting: "❓",
+  stop: "✅", subagent: "👥", compact: "🗜", model: "🔁", session: "🚪", info: "ℹ",
+};
+const TIMELINE_MAX = 400;
+
+let timelineEvents = [];
+let timelineSince = 0;
+const timelineFilter = { who: "", kind: "" };
+
+async function pollEvents() {
+  try {
+    const res = await fetch(`/api/events?since=${timelineSince}&limit=${TIMELINE_MAX}`, { cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json();
+      const events = data.events || [];
+      if (events.length) {
+        timelineEvents = timelineEvents.concat(events).slice(-TIMELINE_MAX);
+        timelineSince = events[events.length - 1].ts;
+        renderTimeline();
+      }
+    }
+  } catch (e) {
+    // サーバーが再起動中など。次の巡回でまた取りに行く。
+  } finally {
+    setTimeout(pollEvents, EVENTS_POLL_MS);
+  }
 }
 
+function eventWho(ev) {
+  if (ev.agent) {
+    const agent = AGENTS.find((a) => a.id === ev.agent);
+    return { key: `a:${ev.agent}`, label: agent ? agent.name : ev.agent };
+  }
+  const short = (ev.session || "").slice(0, 8);
+  return { key: `s:${ev.session}`, label: `ロビー ${short}` };
+}
+
+function formatDuration(ms) {
+  if (ms === undefined || ms === null) return "";
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}秒`;
+  return `${Math.floor(ms / 60000)}分${Math.round((ms % 60000) / 1000)}秒`;
+}
+
+function renderTimeline() {
+  // 絞り込みの選択肢は、届いたイベントに出てくる相手から作る。
+  const whoSelect = document.getElementById("timeline-who");
+  const known = new Map();
+  for (const ev of timelineEvents) {
+    const who = eventWho(ev);
+    known.set(who.key, who.label);
+  }
+  const optionsKey = [...known.keys()].join("|");
+  if (whoSelect.dataset.key !== optionsKey) {
+    whoSelect.dataset.key = optionsKey;
+    whoSelect.innerHTML = `<option value="">全員</option>`
+      + [...known].map(([k, label]) => `<option value="${escapeHtml(k)}">${escapeHtml(label)}</option>`).join("");
+    whoSelect.value = known.has(timelineFilter.who) ? timelineFilter.who : "";
+  }
+
+  const list = document.getElementById("timeline-list");
+  const shown = timelineEvents.filter((ev) => {
+    if (timelineFilter.who && eventWho(ev).key !== timelineFilter.who) return false;
+    if (timelineFilter.kind === "problem") return ["error", "blocked", "waiting"].includes(ev.kind);
+    if (timelineFilter.kind && ev.kind !== timelineFilter.kind) return false;
+    return true;
+  });
+
+  list.innerHTML = "";
+  for (let i = shown.length - 1; i >= 0; i--) {
+    const ev = shown[i];
+    // PreToolUse は完了側に所要時間と一緒に出るので、完了したものは畳む。
+    if (ev.event === "PreToolUse" && ev.tool_use_id
+        && shown.some((o) => o.tool_use_id === ev.tool_use_id && o !== ev && o.event !== "PreToolUse")) {
+      continue;
+    }
+    const who = eventWho(ev);
+    const time = new Date(ev.ts).toLocaleTimeString("ja-JP", { hour12: false });
+    const li = document.createElement("li");
+    li.className = `tl-item kind-${ev.kind}${ev.agent_type || ev.subagent_id ? " sub" : ""}`;
+    const duration = formatDuration(ev.duration_ms);
+    li.innerHTML = `<span class="tl-time">${time}</span>
+      <span class="tl-icon" title="${escapeHtml(KIND_LABEL[ev.kind] || ev.kind)}">${KIND_ICON[ev.kind] || "・"}</span>
+      <span class="tl-who">${escapeHtml(who.label)}</span>
+      <span class="tl-duration">${duration}</span>
+      <span class="tl-summary">${escapeHtml(ev.summary || ev.event)}</span>`;
+    li.title = [ev.event, ev.extra].filter(Boolean).join("\n");
+    list.appendChild(li);
+  }
+  if (!list.children.length) {
+    list.innerHTML = `<li class="tl-empty">まだ何も起きていません</li>`;
+  }
+}
+
+function setupTimeline() {
+  const whoSelect = document.getElementById("timeline-who");
+  const kindSelect = document.getElementById("timeline-kind");
+  kindSelect.innerHTML = `<option value="">すべて</option><option value="problem">問題だけ</option>`
+    + Object.entries(KIND_LABEL).map(([k, label]) => `<option value="${k}">${label}</option>`).join("");
+  whoSelect.addEventListener("change", () => { timelineFilter.who = whoSelect.value; renderTimeline(); });
+  kindSelect.addEventListener("change", () => { timelineFilter.kind = kindSelect.value; renderTimeline(); });
+  // 開いた時点から過去1時間ぶんを見せる。全部遡ると重い。
+  timelineSince = Date.now() - 60 * 60 * 1000;
+  pollEvents();
+}
+
+
+// --------------------------------------------------------------------------
+// 起動
+// --------------------------------------------------------------------------
+
 async function init() {
-  setupLogToggle();
   setupAdopt();
   setupQuestionModal();
   try {
@@ -863,6 +1080,7 @@ async function init() {
     document.getElementById("topbar-sub").textContent = `設定を読み込めません: ${e.message}`;
   }
   poll();
+  setupTimeline();
 }
 
 init();

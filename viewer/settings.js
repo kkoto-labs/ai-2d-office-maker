@@ -4,6 +4,7 @@ const WORKSPACES_KEY = "__workspaces__";
 const SUBAGENTS_KEY = "__subagents__";
 const CHART_KEY = "__chart__";
 const DEPTS_KEY = "__departments__";
+const MONITOR_KEY = "__monitor__";
 const NEW_DEPT_VALUE = "__new_dept__";
 
 // サブエージェントに渡せるツール。frontmatter には英語名で書く決まりなので、
@@ -71,6 +72,7 @@ function startEditing() {
   // 編集は必ず複製に対して行う。保存せずに離れたとき、実際の設定が
   // 中途半端に書き換わっていない状態を保つため。
   draft = JSON.parse(JSON.stringify(office.config));
+  draft.monitor = { ...(office.monitor || {}), ...(draft.monitor || {}) };
   draftSouls = { ...office.souls };
   draftSubagents = office.subagent_catalog.map((s) => {
     const meta = draft.subagents[s.name] || {};
@@ -152,6 +154,7 @@ function renderSettingsNav() {
     [CHART_KEY, "🗺 組織図", "関係性を図で確認する"],
     [DEPTS_KEY, "🏢 部署", "部署の新設と上下関係"],
     [WORKSPACES_KEY, "📁 ワークスペース", "作業ディレクトリの管理"],
+    [MONITOR_KEY, "📡 動作監視", "止まり・失敗の知らせ方"],
   ]) {
     const li = document.createElement("li");
     li.className = `nav-item nav-meta${selectedKey === key ? " active" : ""}`;
@@ -275,6 +278,10 @@ function renderSelectedEditor() {
   }
   if (selectedKey === DEPTS_KEY) {
     renderDepartmentsEditor(el);
+    return;
+  }
+  if (selectedKey === MONITOR_KEY) {
+    renderMonitorEditor(el);
     return;
   }
   const agent = draft.agents.find((a) => a.id === selectedKey);
@@ -1293,6 +1300,111 @@ async function browseForDirectory(button, input, workspaceKey) {
     button.disabled = false;
     button.textContent = label;
   }
+}
+
+// --------------------------------------------------------------------------
+// 動作監視
+// --------------------------------------------------------------------------
+
+function renderMonitorEditor(el) {
+  const m = draft.monitor;
+  el.innerHTML = `
+    <section class="edit-section">
+      <h3>止まりの検知</h3>
+      <div class="field-grid">
+        <label class="field"><span>無反応とみなす時間（分）</span>
+          <input type="number" min="1" max="240" data-monitor="stall_minutes" value="${m.stall_minutes}" /></label>
+        <label class="field"><span>コマンド実行中の無反応（分）</span>
+          <input type="number" min="1" max="720" data-monitor="stall_run_minutes" value="${m.stall_run_minutes}" /></label>
+      </div>
+      <p class="hint">状態が変わらないまま、この時間が過ぎたキャラを「無反応」として要対応に出します。
+      ビルドやテストなどコマンドの実行は長くかかることがあるので、別に長めの時間を持ちます。</p>
+    </section>
+    <section class="edit-section">
+      <h3>知らせ方</h3>
+      <label class="check"><input type="checkbox" data-monitor-check="desktop_notify" ${m.desktop_notify ? "checked" : ""} />
+        要対応が増えたらデスクトップ通知を出す</label>
+      <p class="hint">ブラウザの通知の許可が必要です。オフィスの画面を開いているあいだだけ届きます。</p>
+    </section>
+    <section class="edit-section">
+      <h3>コンテキスト</h3>
+      <label class="field"><span>コンテキストの上限（トークン）</span>
+        <input type="number" min="10000" max="10000000" step="1000" data-monitor="context_limit" value="${m.context_limit}" /></label>
+      <p class="hint">キャラの下のゲージの分母です。モデル名に [1m] が付くものは100万で数えます。</p>
+    </section>
+    <section class="edit-section">
+      <h3>ターミナル・デスクトップアプリのセッション</h3>
+      <p class="hint">オフィスの外で開いた claude は、会話ログから様子を読み取ってロビーに出しています。
+      この方法では、権限の確認待ちとコマンドの実行中を見分けられません。</p>
+      <label class="check"><input type="checkbox" id="global-hooks-toggle" disabled />
+        全体設定にフックを足して、確実に監視する</label>
+      <p class="hint" id="global-hooks-status">確認中...</p>
+      <p class="warn">ONにすると <code>~/.claude/settings.json</code> に監視用のフックを書き足します。
+      すべての Claude Code セッションで、ツールを使うたびに小さなスクリプトが動きます。
+      OFFにすると、オフィスが足した項目だけを取り除きます（元のファイルは state/ に控えます）。
+      この切り替えはすぐに反映され、「保存」は要りません。</p>
+    </section>
+  `;
+
+  for (const input of el.querySelectorAll("[data-monitor]")) {
+    input.addEventListener("input", () => {
+      const value = Number(input.value);
+      if (Number.isFinite(value)) draft.monitor[input.dataset.monitor] = value;
+      dirty = true;
+    });
+  }
+  for (const input of el.querySelectorAll("[data-monitor-check]")) {
+    input.addEventListener("change", async () => {
+      draft.monitor[input.dataset.monitorCheck] = input.checked;
+      dirty = true;
+      if (input.checked && "Notification" in window && Notification.permission === "default") {
+        await Notification.requestPermission();
+      }
+    });
+  }
+  wireGlobalHooks(el);
+}
+
+async function wireGlobalHooks(el) {
+  const toggle = el.querySelector("#global-hooks-toggle");
+  const status = el.querySelector("#global-hooks-status");
+  const show = (data) => {
+    toggle.checked = !!data.enabled;
+    toggle.disabled = !!data.error;
+    status.textContent = data.error
+      ? `設定ファイルを読めません: ${data.error}`
+      : (data.enabled ? `ON（${data.path}）` : "OFF");
+  };
+  try {
+    const res = await fetch("/api/monitor/global-hooks", { cache: "no-store" });
+    show(await res.json());
+  } catch (e) {
+    status.textContent = `確認できません: ${e.message}`;
+    return;
+  }
+  toggle.addEventListener("change", async () => {
+    toggle.disabled = true;
+    status.textContent = "反映中...";
+    try {
+      const res = await fetch("/api/monitor/global-hooks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: toggle.checked }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        status.textContent = data.error || `失敗しました (${res.status})`;
+        toggle.checked = !toggle.checked;
+        toggle.disabled = false;
+        return;
+      }
+      show(data);
+    } catch (e) {
+      status.textContent = `失敗しました: ${e.message}`;
+      toggle.checked = !toggle.checked;
+      toggle.disabled = false;
+    }
+  });
 }
 
 function addAgent() {

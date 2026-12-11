@@ -10,6 +10,14 @@ config/office.json
 state/sessions/
 state/agents.json
 
+# 動作監視の記録（イベントの時系列、会話ログの読んだ位置、全体フックで見えたセッション）
+state/events*.jsonl
+state/events*.jsonl.lock
+state/scan_offsets.json
+state/scan_offsets.json.*.tmp
+state/hooked_sessions/
+state/settings.json.bak
+
 # 排他制御のためだけに作られるロックファイル
 state/agents.json.lock
 config/office.json.lock

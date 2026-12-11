@@ -1,6 +1,6 @@
 # ハーネスの動作監視 設計書（初版）
 
-日付: 2026-12-11（2026-12-12 監視対象の優先を反映） / 状態: 提案（KAIの確認待ち）
+日付: 2026-12-11（2026-12-12 監視対象の優先を反映） / 状態: 採用・実装済み（KAIが 2026-12-12 に承認）
 
 ## 目的
 
@@ -80,7 +80,7 @@ Claude Codeのフック仕様（https://code.claude.com/docs/en/hooks 、2026-12
 ### 無反応の検知
 
 - 状態が `working` / `thinking` のまま、最後のイベントから **N分**（既定5分、設定画面で変更可）動きが無いキャラを `stalled`（無反応）として表示する
-- 判定はフックでなく `server.py` 側の定期処理で行う（フックはイベントが無いと呼ばれないため）
+- 判定は画面側（`viewer/app.js` の `displayState`）で、最後の更新時刻からの経過で行う（フックはイベントが無いと呼ばれないため。サーバーに定期処理を足すより単純）
 - 長いビルドなど正当に時間がかかるツールで誤検知しないよう、`PreToolUse` が `Bash` で実行中のときは閾値を長め（既定15分）にする
 
 ### 注意を集める
@@ -95,7 +95,7 @@ Claude Codeのフック仕様（https://code.claude.com/docs/en/hooks 、2026-12
 - フックが受け取ったイベントを、変換前の要点ごと `state/events.jsonl` に1行ずつ追記する
 - 1行の中身: `ts`（ミリ秒）/ `agent`（内部ID）/ `session_id` / `event` / `tool_name` / `tool_use_id` / `summary`（`tool_detail` の結果、先頭80文字）/ `agent_type`・`agent_id`（サブエージェント）/ `extra`（拒否理由・エラー種別・通知の種類など）
 - プロンプトやツール入力の全文は保存しない（今の `sessionscan.py` と同じく先頭だけ）
-- 肥大化対策: 1万行を超えたら古い半分を `state/events.1.jsonl` へ回し、それより古いものは捨てる
+- 肥大化対策: 2MBを超えたら `state/events.1.jsonl` へ回し、それより古いものは捨てる
 - `state/agents.json` とは別ファイルにし、ロックも分ける（毎秒のポーリングで読む `agents.json` を太らせない）
 
 ### 所要時間
@@ -131,10 +131,12 @@ claude.ai のクラウドセッションやこのプロジェクトのスレッ�
 
 ## 変更するファイル（1〜4）
 
-- `server.py`: `HOOK_EVENTS` の追加、無反応の定期判定、`GET /api/events`、B+のスイッチ（全体設定への追加と取り外し）
+- `server.py`: `HOOK_EVENTS` の追加、`GET /api/events`、B+のスイッチ（全体設定への追加と取り外し）、書き込み系APIの送信元チェック（別サイトから localhost へPOSTさせる攻撃の対策）
 - `hooks/update_state.py`: 新イベントの変換、`events.jsonl` への追記、使用量の推定
 - `sessionscan.py`: 差分読み込みと、会話ログの記録からイベントへの読み替え（B）
 - 新規 `eventlog.py`: `events.jsonl` の追記・ローテーション・差分読み出し（`statefile.py` のロックを流用）
+- 新規 `transcript.py`: 会話ログの読み方（使用量、差分読み込み、イベントへの読み替え）を1か所に集める
+- 新規 `globalhooks.py`: 全体設定へのフックの足し外し
 - `viewer/app.js` / `index.html` / `style.css`: 要対応バー、状態アイコン、タイムライン、ゲージ
 - `officeconfig.py` と設定画面: 無反応の閾値、デスクトップ通知のON/OFF
 - `.gitignore`: `state/events*.jsonl`
