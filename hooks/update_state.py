@@ -313,7 +313,7 @@ def main():
         tokens, model = transcript.context_usage(data.get("transcript_path"))
         if tokens is not None:
             usage = {"tokens": tokens, "model": model,
-                     "limit": transcript.context_limit(model, context_settings())}
+                     "limit": transcript.context_limit(model, context_settings(), tokens)}
 
     if state is None and usage is None and event != "PostModelSwitch":
         return

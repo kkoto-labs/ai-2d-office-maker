@@ -87,10 +87,9 @@ def scan_with_events(exclude_sessions=(), now=None, collect_events=True):
 
         if collect_events:
             if session_id not in offsets:
-                # 初めて見るセッションは過去を遡らず、いまの末尾から見張り始める。
-                try:
-                    offsets[session_id] = max(0, os.path.getsize(path) - transcript.TAIL_BYTES)
-                except OSError:
+                offsets[session_id] = _start_offset(path)
+                if offsets[session_id] is None:
+                    offsets.pop(session_id, None)
                     continue
             records, offsets[session_id] = transcript.read_from(path, offsets[session_id])
             for record in records:
@@ -118,8 +117,9 @@ def scan_with_events(exclude_sessions=(), now=None, collect_events=True):
             if tracker.context:
                 info["context"] = dict(tracker.context)
                 info["context"]["limit"] = transcript.context_limit(
-                    tracker.context.get("model"), _context_limit())
+                    tracker.context.get("model"), _context_limit(), tracker.context.get("tokens"))
             info["harness"] = "claude"
+            info["transcript"] = path
             found[session_id] = info
 
     for session_id, path in codexlog.iter_recent_files(now, ACTIVE_WINDOW):
@@ -130,13 +130,14 @@ def scan_with_events(exclude_sessions=(), now=None, collect_events=True):
         tracker = _TRACKERS.setdefault(session_id, _Tracker())
         codex = tracker.codex
         if not codex.get("cwd"):
-            for record in codexlog.read_head(path):
-                codexlog.record_events(record, codex)
+            for record in codexlog.read_head(path, limit=20):
+                # 先頭からは設定の記録だけを読む（動作の記録は下で時系列として読む）。
+                if record.get("type") in codexlog.SETUP_TYPES:
+                    codexlog.record_events(record, codex)
         key = f"codex:{session_id}"
         if key not in offsets or not collect_events:
-            try:
-                start = max(0, os.path.getsize(path) - transcript.TAIL_BYTES)
-            except OSError:
+            start = _start_offset(path)
+            if start is None:
                 continue
             offsets.setdefault(key, start)
         records, next_offset = transcript.read_from(path, offsets[key])
@@ -165,6 +166,8 @@ def scan_with_events(exclude_sessions=(), now=None, collect_events=True):
             "updated_at": os.path.getmtime(path),
             "harness": "codex",
             "model": codex.get("model"),
+            "skills_loaded": len(codex.get("skills") or []),
+            "transcript": path,
         }
         if hooked is not None and hooked.get("updated_at", 0) >= info["updated_at"] - 5:
             info["state"] = hooked.get("state") or info["state"]
@@ -256,6 +259,27 @@ OFFSETS_PATH = os.path.join(BASE_DIR, "state", "scan_offsets.json")
 HOOKED_DIR = os.path.join(BASE_DIR, "state", "hooked_sessions")
 # 全体フックの記録がこれより古ければ、もうフックで見えていないとみなす。
 HOOKED_FRESH_SECONDS = 15 * 60
+
+
+# このモジュールを読み込んだ時刻 = サーバーの起動時刻。
+STARTED_AT = time.time()
+
+
+def _start_offset(path):
+    """初めて見たセッションをどこから読むか。
+
+    サーバーが起動してから始まったセッションは先頭から読む（最初の指示を取りこぼさない。
+    起動直後に大きな添付が書かれ、末尾64KBより前に押し出されることがある）。
+    それより前からあるセッションは過去を遡らず、末尾から見張り始める。
+    """
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None
+    started = transcript.first_timestamp(path)
+    if started is not None and started >= STARTED_AT - 30:
+        return 0
+    return max(0, size - transcript.TAIL_BYTES)
 
 
 def _record_ts(record, now):

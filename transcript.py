@@ -115,9 +115,16 @@ def context_usage(path):
     return latest_usage(read_tail(path))
 
 
-def context_limit(model, default_limit):
-    """モデルのコンテキスト上限。名前に [1m] が付くものは100万トークン。"""
+def context_limit(model, default_limit, tokens=None):
+    """モデルのコンテキスト上限。
+
+    100万トークンで使っていても、会話ログのモデル名には [1m] が付かない
+    （2026-12-26 KAIのPCで確認）。名前に付いているとき、または使用量が既定の
+    上限を超えたときは100万とみなす。
+    """
     if model and "[1m]" in str(model):
+        return 1_000_000
+    if tokens and tokens > default_limit:
         return 1_000_000
     return default_limit
 
@@ -220,3 +227,99 @@ def record_events(record, tool_names):
             texts = [c.get("text") for c in blocks if c.get("type") == "text" and c.get("text")]
             events.append({"event": "Stop", "summary": (texts[-1] if texts else "応答しました")})
     return events
+
+
+# --- 実際に渡されたスキルの一覧 ----------------------------------------------
+# Claude Code は起動時に、モデルへ渡したスキルの一覧を会話ログに残す
+# （type=attachment, attachment.type=skill_listing, names=[...]）。2026-12-26 KAIのPCで確認。
+# isInitial=true が全量、false は説明が変わったスキルの差分（追加・更新のみ、削除は無い）。
+# ファイルを探して組み立てるより確かで、組み込みや claude.ai 同期のスキルも漏れない。
+
+_LISTING_CACHE = {}
+
+
+def apply_skill_listing(record, names):
+    """記録が skill_listing なら names（順序付きの dict: 名前 → True）を更新して True を返す。"""
+    if record.get("type") != "attachment" or record.get("isSidechain"):
+        return False
+    attachment = record.get("attachment")
+    if not isinstance(attachment, dict) or attachment.get("type") != "skill_listing":
+        return False
+    listed = [n for n in attachment.get("names") or [] if isinstance(n, str)]
+    if attachment.get("isInitial", True):
+        names.clear()
+    for name in listed:
+        names[name] = True
+    return True
+
+
+def skill_listing(path):
+    """会話ログ全体から、いま Claude に渡っているスキル名の一覧を返す。無ければ None。
+
+    ログは数MBになるので、skill_listing を含む行だけを JSON として読む。
+    更新時刻とサイズが同じなら前回の結果を使う。
+    """
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    key = (path, stat.st_mtime, stat.st_size)
+    cached = _LISTING_CACHE.get(path)
+    if cached and cached[0] == key:
+        return cached[1]
+    names = {}
+    found = False
+    try:
+        with open(path, "rb") as f:
+            for line in f:
+                if b'"skill_listing"' not in line:
+                    continue
+                try:
+                    record = json.loads(line.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if isinstance(record, dict) and apply_skill_listing(record, names):
+                    found = True
+    except OSError:
+        return None
+    result = list(names) if found else None
+    _LISTING_CACHE[path] = (key, result)
+    return result
+
+
+def first_timestamp(path):
+    """会話ログの最初の記録の時刻（秒）。新しく始まったセッションかを見分けるのに使う。"""
+    from datetime import datetime
+    try:
+        with open(path, "rb") as f:
+            for _ in range(20):
+                line = f.readline()
+                if not line:
+                    break
+                try:
+                    record = json.loads(line.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                value = record.get("timestamp") if isinstance(record, dict) else None
+                if isinstance(value, str):
+                    try:
+                        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        continue
+    except OSError:
+        pass
+    return None
+
+
+def find_session_file(session_id, projects_dir=None):
+    """セッションIDから会話ログのパスを探す（~/.claude/projects/*/<ID>.jsonl）。"""
+    projects_dir = projects_dir or os.path.join(os.path.expanduser("~"), ".claude", "projects")
+    try:
+        projects = os.listdir(projects_dir)
+    except OSError:
+        return None
+    for project in projects:
+        path = os.path.join(projects_dir, project, f"{session_id}.jsonl")
+        if os.path.isfile(path):
+            return path
+    return None

@@ -108,3 +108,66 @@ class DiscoverTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SyncedNestedTest(DiscoverTest):
+    def test_synced_nested_under_id_folder(self):
+        # 2026-12 の Claude は synced/<ID>/<名前>/SKILL.md に置く。
+        make_skill(os.path.join(self.home, "skills", "synced", "abc123"), "pptx")
+        found = self.invokes()
+        self.assertEqual(found["/pptx"]["source"], "synced")
+
+
+class SkillListingTest(unittest.TestCase):
+    """会話ログの skill_listing（Claude に実際に渡った一覧）を読む。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "s.jsonl")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, records):
+        with open(self.path, "w", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    def listing(self, names, initial=True, sidechain=False):
+        return {"type": "attachment", "isSidechain": sidechain,
+                "attachment": {"type": "skill_listing", "isInitial": initial,
+                               "skillCount": len(names), "names": names}}
+
+    def test_initial_then_delta_and_sidechain_ignored(self):
+        import transcript
+        self.write([
+            {"type": "user", "message": {"role": "user", "content": "やあ"}},
+            self.listing(["init", "anthropic-skills:pdf", "deploy"]),
+            self.listing(["subagent-only"], sidechain=True),
+            self.listing(["deploy", "new-one"], initial=False),
+        ])
+        self.assertEqual(transcript.skill_listing(self.path),
+                         ["init", "anthropic-skills:pdf", "deploy", "new-one"])
+
+    def test_no_listing_returns_none(self):
+        import transcript
+        self.write([{"type": "user", "message": {"role": "user", "content": "やあ"}}])
+        self.assertIsNone(transcript.skill_listing(self.path))
+
+    def test_merge_marks_files_not_loaded(self):
+        home = os.path.join(self.tmp.name, "home")
+        make_skill(os.path.join(home, "skills"), "deploy", "description: 本番に出す\n")
+        make_skill(os.path.join(home, "skills"), "broken-one")
+        saved = (skills.HOME_CLAUDE, skills.managed_dir)
+        skills.HOME_CLAUDE = home
+        skills.managed_dir = lambda: os.path.join(self.tmp.name, "managed")
+        try:
+            disk = skills.discover(self.tmp.name)
+        finally:
+            skills.HOME_CLAUDE, skills.managed_dir = saved
+        loaded, missing = skills.merge_claude(["deploy", "init", "anthropic-skills:pdf"], disk)
+        by = {s["invoke"]: s for s in loaded}
+        self.assertEqual(by["/deploy"]["description"], "本番に出す")
+        self.assertEqual(by["/init"]["source"], "builtin")
+        self.assertEqual(by["/anthropic-skills:pdf"]["source"], "synced")
+        self.assertEqual([m["invoke"] for m in missing], ["/broken-one"])

@@ -1081,7 +1081,7 @@ function setupTimeline() {
 // スキル一覧
 // --------------------------------------------------------------------------
 
-const SKILL_SOURCE_ORDER = ["managed", "admin", "personal", "legacy", "synced", "project", "added", "plugin", "system"];
+const SKILL_SOURCE_ORDER = ["managed", "admin", "personal", "legacy", "synced", "project", "added", "plugin", "system", "builtin"];
 
 async function openSkills(query, label) {
   const modal = document.getElementById("skills-modal");
@@ -1129,13 +1129,29 @@ function skillsHtml(data) {
       <ul class="skill-list">${rows}</ul></section>`;
   }).join("");
   const dirs = [data.cwd, ...(data.add_dirs || [])].map((d) => `<code>${escapeHtml(d)}</code>`).join("、");
+  const fromLog = data.listing_source === "log";
+  const missing = data.not_loaded || [];
+  const missingHtml = missing.length
+    ? `<section class="skill-group not-loaded"><h3>ファイルはあるのに渡っていない（${missing.length}）</h3>
+        <p class="hint">置き場所にはあるのに、このセッションには読み込まれていません。
+        書式の誤り、無効化、別のフォルダ向けなどが考えられます。</p>
+        <ul class="skill-list">${missing.map((s) => `<li class="skill-row" title="${escapeHtml(s.path)}">
+          <div class="skill-head"><code>${escapeHtml(s.invoke)}</code>
+          <span class="skill-tag off">未読み込み</span></div></li>`).join("")}</ul></section>`
+    : "";
+  const ai = data.harness === "codex" ? "Codex" : "Claude";
+  const sourceNote = fromLog
+    ? `<p class="hint">会話ログに残る「${ai} に実際に渡したスキルの一覧」です（いちばん確かな情報）。</p>`
+    : `<p class="hint warn-soft">会話ログに一覧が見つからないため、置き場所のファイルから組み立てた推定です。
+        ${ai === "Claude" ? "組み込みのスキルなどは含みません。" : ""}</p>`;
+  const usedNote = data.harness === "codex"
+    ? "「使用」は SKILL.md を読んだ回数です（Codex はスキルを使うときにこのファイルを開きます）。"
+    : "「使用」は Skill ツールで呼び出した回数です。";
   return `<p class="hint">作業フォルダ: ${dirs}。全${data.skills.length}件。</p>
+    ${sourceNote}
     ${sections || `<p class="hint">スキルは見つかりませんでした。</p>`}
-    ${data.harness === "codex"
-      ? `<p class="hint">Codex の読み込み元（.agents/skills など）から組み立てた一覧です。「使用」は SKILL.md を読んだ回数です
-        （Codex はスキルを使うときにこのファイルを開きます）。</p>`
-      : `<p class="hint">ファイルから組み立てた一覧です。Claude Code に組み込みのスキル（/doctor など）と、
-        サブフォルダを触ったときに読まれる入れ子のスキルは含みません。「使用」はこのオフィスが記録した呼び出し回数です。</p>`}`;
+    ${missingHtml}
+    <p class="hint">${usedNote}</p>`;
 }
 
 function setupSkills() {

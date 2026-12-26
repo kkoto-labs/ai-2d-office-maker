@@ -61,7 +61,7 @@ def _clip(value, limit):
 def make_record(*, event, source, agent=None, session_id=None, tool_name=None,
                 tool_use_id=None, summary="", extra=None, agent_type=None,
                 subagent_id=None, notification_type=None, duration_ms=None,
-                ts=None, harness=None):
+                ts=None, harness=None, skill=None):
     """1行分の記録を作る。値の切り詰めはここに集める。"""
     record = {
         "ts": int((ts if ts is not None else time.time()) * 1000),
@@ -78,6 +78,8 @@ def make_record(*, event, source, agent=None, session_id=None, tool_name=None,
         "notification_type": notification_type,
         "extra": _clip(extra, EXTRA_LEN),
         "duration_ms": duration_ms,
+        # Codex が SKILL.md を読んだときの、そのスキルのフォルダ名
+        "skill": skill,
         # どのエージェントのハーネスか（"claude" / "codex"）。無ければ claude。
         "harness": harness if harness and harness != "claude" else None,
     }

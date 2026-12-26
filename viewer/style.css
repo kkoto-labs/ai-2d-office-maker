@@ -1533,3 +1533,5 @@ label.check { display: flex; gap: 8px; align-items: center; font-size: 13px; col
 .harness-tag.claude { background: #4a2f22; color: #ffb38a; }
 .harness-tag.codex { background: #1f3346; color: #9fd3ff; }
 .skill-tag.off { background: #4a2228; color: #ffb3bd; }
+.hint.warn-soft { color: #ffd28a; }
+.skill-group.not-loaded h3 { color: #ffb3bd; }

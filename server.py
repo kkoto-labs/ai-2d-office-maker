@@ -15,11 +15,13 @@ import uuid
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import codexlog
 import eventlog
 import globalhooks
 import officeconfig
 import sessionscan
 import skills
+import transcript
 from statefile import load_state, state_lock, write_state
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -563,10 +565,18 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_json(200, {"events": events, "now": int(time.time() * 1000)})
 
     def handle_get_skills(self):
-        """セッションが認識しているスキルの一覧。?agent=<ID> か ?session=<ID>"""
+        """セッションが認識しているスキルの一覧。?agent=<ID> か ?session=<ID>
+
+        会話ログに残る「モデルに実際に渡したスキルの一覧」を正とする（Claude は
+        skill_listing、Codex は world_state）。ログに一覧が無いときだけ、
+        ファイルを探して組み立てた一覧で代える。ファイルにはあるのに渡っていない
+        スキルは別に返す（スキルが読み込まれていない、を見つけるため）。
+        """
         query = parse_qs(urlparse(self.path).query)
         agent_id = (query.get("agent") or [None])[0]
         session_id = (query.get("session") or [None])[0]
+        harness = "claude"
+        log_path = None
         try:
             if agent_id:
                 cfg = officeconfig.load()
@@ -576,6 +586,11 @@ class Handler(SimpleHTTPRequestHandler):
                     return
                 paths = officeconfig.workspace_paths(cfg, agent)
                 cwd, add_dirs = (paths[0] if paths else BASE_DIR), paths[1:]
+                try:
+                    with open(session_file(agent_id), encoding="utf-8") as f:
+                        log_path = transcript.find_session_file(f.read().strip())
+                except OSError:
+                    log_path = None
             elif session_id:
                 guest = (load_state(STATE_PATH).get("guests") or {}).get(session_id)
                 if not guest or not guest.get("cwd"):
@@ -583,13 +598,8 @@ class Handler(SimpleHTTPRequestHandler):
                     return
                 # 管理外のセッションに --add-dir が渡されているかは外から分からない。
                 cwd, add_dirs = guest["cwd"], []
-                if guest.get("harness") == "codex":
-                    found = skills.discover_codex(cwd)
-                    events = eventlog.read_since(0, session=session_id, limit=0)
-                    self.send_json(200, {"cwd": cwd, "add_dirs": [], "harness": "codex",
-                                         "skills": found,
-                                         "used": skills.count_codex_skill_reads(events, found)})
-                    return
+                harness = guest.get("harness") or "claude"
+                log_path = guest.get("transcript")
             else:
                 self.send_json(400, {"error": "agent か session を指定してください。"})
                 return
@@ -597,15 +607,37 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json(500, {"error": f"読み込めません: {e}"})
             return
 
-        found = skills.discover(cwd, add_dirs)
-        # 実際に使われたスキルは、時系列の Skill ツールの呼び出しから数える。
-        used = {}
-        for event in eventlog.read_since(0, agent=agent_id, session=session_id, limit=0):
-            if event.get("tool") == "Skill" and event.get("event") == "PreToolUse":
-                name = (event.get("summary") or "").partition(": ")[2].strip().lstrip("/")
-                if name:
-                    used[name] = used.get(name, 0) + 1
-        self.send_json(200, {"cwd": cwd, "add_dirs": add_dirs, "skills": found, "used": used})
+        events = eventlog.read_since(0, agent=agent_id, session=session_id, limit=0)
+        if harness == "codex":
+            disk = skills.discover_codex(cwd)
+            state = {}
+            for record in codexlog.read_head(log_path, limit=20) if log_path else []:
+                if record.get("type") in codexlog.SETUP_TYPES:
+                    codexlog.record_events(record, state)
+            if state.get("skills"):
+                found, missing = skills.merge_codex(state["skills"], disk)
+                source = "log"
+            else:
+                found, missing, source = disk, [], "disk"
+            used = skills.count_codex_skill_reads(events, found)
+        else:
+            disk = skills.discover(cwd, add_dirs)
+            names = transcript.skill_listing(log_path) if log_path else None
+            if names is not None:
+                found, missing = skills.merge_claude(names, disk)
+                source = "log"
+            else:
+                found, missing, source = disk, [], "disk"
+            # 実際に使われたスキルは、時系列の Skill ツールの呼び出しから数える。
+            used = {}
+            for event in events:
+                if event.get("tool") == "Skill" and event.get("event") == "PreToolUse":
+                    name = (event.get("summary") or "").partition(": ")[2].strip().lstrip("/")
+                    if name:
+                        used[name] = used.get(name, 0) + 1
+        self.send_json(200, {"cwd": cwd, "add_dirs": add_dirs, "harness": harness,
+                             "listing_source": source, "skills": found,
+                             "not_loaded": missing, "used": used})
 
     def handle_global_hooks(self):
         """全体フックの足し外し。{"enabled": true|false, "target": "claude"|"codex"}

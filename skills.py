@@ -286,7 +286,17 @@ def discover(cwd, add_dirs=(), plugins_dir=None):
             offer(entry)
 
     # 同期スキルは手元のスキルやコマンドに名前を譲り、そのときは /anthropic-skills:名前 になる。
-    for entry in _skills_in(os.path.join(personal, "skills", "synced"), "synced"):
+    # 置き場所は synced/<ID>/<名前>/SKILL.md と1段深い（2026-12-26 KAIのPCで確認）。
+    # 古い形の synced/<名前>/SKILL.md も読む。
+    synced_root = os.path.join(personal, "skills", "synced")
+    synced = _skills_in(synced_root, "synced")
+    try:
+        groups = sorted(os.listdir(synced_root))
+    except OSError:
+        groups = []
+    for group in groups:
+        synced += _skills_in(os.path.join(synced_root, group), "synced")
+    for entry in synced:
         offer(entry, namespace_on_clash="anthropic-skills")
 
     return sorted(ordered, key=lambda e: e["invoke"])
@@ -299,6 +309,7 @@ def discover(cwd, add_dirs=(), plugins_dir=None):
 # 同名でも統合されず両方が並ぶ。呼び出しは $名前。
 
 CODEX_SOURCE_LABEL = {
+    "plugin": "プラグイン",
     "project": "プロジェクト（.agents）",
     "personal": "個人（~/.agents）",
     "legacy": "個人（~/.codex・旧）",
@@ -314,13 +325,7 @@ def _codex_home():
 def codex_disabled(codex_home=None):
     """~/.codex/config.toml の [[skills.config]] で enabled = false のもの（名前とパス）。"""
     path = os.path.join(codex_home or _codex_home(), "config.toml")
-    try:
-        import tomllib
-        with open(path, "rb") as f:
-            data = tomllib.load(f)
-    except Exception:
-        return set(), set()
-    entries = ((data.get("skills") or {}).get("config") or []) if isinstance(data, dict) else []
+    entries = _skills_config_entries(path)
     names, paths = set(), set()
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict) or entry.get("enabled", True):
@@ -330,6 +335,49 @@ def codex_disabled(codex_home=None):
         if entry.get("path"):
             paths.add(os.path.normcase(os.path.abspath(entry["path"])))
     return names, paths
+
+
+def _skills_config_entries(path):
+    """config.toml の [[skills.config]] の並びを読む。
+
+    tomllib は Python 3.11 から。3.10 でも動くよう、無ければこの表だけを
+    「キー = 値」の行で読む（文字列と true/false だけ扱えれば足りる）。
+    """
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        try:
+            with open(path, "rb") as f:
+                data = tomllib.load(f)
+        except Exception:
+            return []
+        entries = (data.get("skills") or {}).get("config") if isinstance(data, dict) else None
+        return entries if isinstance(entries, list) else []
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    entries, current = [], None
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip() if not raw.strip().startswith(("name", "path")) else raw.strip()
+        if line.startswith("["):
+            current = {} if line.replace(" ", "") == "[[skills.config]]" else None
+            if current is not None:
+                entries.append(current)
+            continue
+        if current is None or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if value in ("true", "false"):
+            current[key] = value == "true"
+        elif len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+            current[key] = value[1:-1].replace("\\\\", "\\") if value[0] == '"' else value[1:-1]
+    return entries
 
 
 def discover_codex(cwd):
@@ -368,6 +416,12 @@ def count_codex_skill_reads(events, skills_found):
     for event in events:
         if event.get("event") != "PreToolUse":
             continue
+        if event.get("skill"):
+            for skill in skills_found:
+                if event["skill"] in (skill.get("folder"), skill["name"], skill["name"].split(":")[-1]):
+                    used[skill["name"]] = used.get(skill["name"], 0) + 1
+                    break
+            continue
         summary = (event.get("summary") or "").replace("\\", "/")
         if "SKILL.md" not in summary:
             continue
@@ -375,3 +429,57 @@ def count_codex_skill_reads(events, skills_found):
             if f"/{skill.get('folder', skill['name'])}/SKILL.md" in summary:
                 used[skill["name"]] = used.get(skill["name"], 0) + 1
     return used
+
+
+# --- 会話ログの一覧と突き合わせる ----------------------------------------------
+
+def _guess_source(name):
+    if name.startswith("anthropic-skills:"):
+        return "synced"
+    if ":" in name:
+        return "plugin"
+    return "builtin"
+
+
+SOURCE_LABEL["builtin"] = "組み込み・その他"
+
+
+def merge_claude(loaded_names, disk):
+    """会話ログの「実際に渡された一覧」を正として、ファイルから分かる説明や出どころを添える。
+
+    戻り値は (渡されたスキル, ファイルはあるのに渡されていないスキル)。
+    """
+    by_name = {}
+    for entry in disk:
+        by_name.setdefault(entry["invoke"].lstrip("/"), entry)
+        if entry["source"] == "synced":
+            by_name.setdefault(f"anthropic-skills:{entry['name']}", entry)
+    loaded = []
+    for name in loaded_names:
+        entry = by_name.get(name)
+        if entry:
+            loaded.append({**entry, "invoke": f"/{name}", "loaded": True})
+        else:
+            source = _guess_source(name)
+            loaded.append({"name": name.split(":")[-1], "invoke": f"/{name}", "description": "",
+                           "source": source, "source_label": SOURCE_LABEL[source], "kind": "skill",
+                           "path": "", "origin": "", "model_invocable": True,
+                           "user_invocable": True, "loaded": True})
+    loaded_keys = set(loaded_names)
+    used_entries = {id(by_name[n]) for n in loaded_names if n in by_name}
+    missing = [e for e in disk if e["kind"] == "skill" and id(e) not in used_entries
+               and e["invoke"].lstrip("/") not in loaded_keys]
+    return loaded, missing
+
+
+def merge_codex(loaded, disk):
+    """Codex に渡った一覧（world_state）を正として、ファイルにあるのに渡っていないものを分ける。"""
+    names = {s["name"] for s in loaded}
+    result = [{"name": s["name"], "invoke": f"${s['name']}", "description": s.get("description", ""),
+               "source": s.get("source", "personal"),
+               "source_label": CODEX_SOURCE_LABEL.get(s.get("source"), "プラグイン" if s.get("source") == "plugin" else s.get("source")),
+               "kind": "skill", "path": s.get("path", ""), "folder": s.get("folder"),
+               "model_invocable": True, "loaded": True}
+              for s in loaded]
+    missing = [e for e in disk if e["name"] not in names]
+    return result, missing
