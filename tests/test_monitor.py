@@ -149,7 +149,12 @@ class SessionScanTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         import sessionscan
         self.scan = sessionscan
-        self.saved = (sessionscan.PROJECTS_DIR, sessionscan.OFFSETS_PATH, sessionscan.HOOKED_DIR)
+        import codexlog
+        self.codexlog = codexlog
+        self.saved = (sessionscan.PROJECTS_DIR, sessionscan.OFFSETS_PATH, sessionscan.HOOKED_DIR,
+                      codexlog.SESSIONS_DIR)
+        # 実機の ~/.codex/sessions を拾わないよう、Codex の置き場所も空のフォルダに向ける。
+        codexlog.SESSIONS_DIR = os.path.join(self.tmp.name, "codex")
         sessionscan.PROJECTS_DIR = os.path.join(self.tmp.name, "projects")
         sessionscan.OFFSETS_PATH = os.path.join(self.tmp.name, "offsets.json")
         sessionscan.HOOKED_DIR = os.path.join(self.tmp.name, "hooked")
@@ -159,7 +164,8 @@ class SessionScanTest(unittest.TestCase):
         self.log = os.path.join(sessionscan.PROJECTS_DIR, "p", "abc-123.jsonl")
 
     def tearDown(self):
-        (self.scan.PROJECTS_DIR, self.scan.OFFSETS_PATH, self.scan.HOOKED_DIR) = self.saved
+        (self.scan.PROJECTS_DIR, self.scan.OFFSETS_PATH, self.scan.HOOKED_DIR,
+         self.codexlog.SESSIONS_DIR) = self.saved
         self.tmp.cleanup()
 
     def test_failure_is_reported_once_and_marks_guest(self):

@@ -244,3 +244,11 @@ class StartOffsetTest(unittest.TestCase):
             self.assertEqual(sessionscan._start_offset(path), 0)
             write("2026-01-01T00:00:00.000Z")
             self.assertGreater(sessionscan._start_offset(path), 0)
+
+
+class ExecSummaryTest(unittest.TestCase):
+    def test_js_wrapper_and_plain(self):
+        self.assertEqual(codexlog.exec_summary('const r = await tools.exec_command({cmd: "exit 3", workdir: "."});\ntext(r)'),
+                         "exec: exit 3")
+        self.assertEqual(codexlog.exec_summary("text(await tools.exec_command(args))"), "exec")
+        self.assertEqual(codexlog.exec_summary("npm test"), "exec: npm test")

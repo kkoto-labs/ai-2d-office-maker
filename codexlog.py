@@ -185,7 +185,7 @@ def record_events(record, state):
             summary = tool_summary(name, args)
             if name == "exec" and isinstance(payload.get("input"), str):
                 # exec の input は JSON ではなく実行するコマンドそのもの（2026-12 の Codex）。
-                summary = f"exec: {_first_line(payload['input'])}"
+                summary = exec_summary(payload["input"])
                 # 結果は item_completed の CommandExecution に来るが、call_id では結べない。
                 # 呼んだ順に結果が返るものとして、順番で対にする。
                 state.setdefault("pending_exec", []).append(call_id)
@@ -271,6 +271,26 @@ def record_events(record, state):
                 state["context"] = {"tokens": int(tokens), "model": state.get("model"),
                                     "limit": state.get("context_window")}
     return events
+
+
+EXEC_ARG_RE = re.compile(r"""\b(?:cmd|command)\s*[:=]\s*(?:\[[^\]]*?,\s*)?(["'`])((?:\\.|(?!\1).)*)\1""", re.S)
+
+
+def exec_summary(raw):
+    """exec の input から、実行するコマンドを1行で取り出す。
+
+    2026-12 の Codex は input に tools.exec_command({cmd: "..."}) を呼ぶ JS を書くことがある。
+    その引数が読めればコマンドを、読めなければ「exec」とだけ出す（結果の記録でコマンドが分かる）。
+    素のコマンドが書かれているときはそのまま使う。
+    """
+    text = str(raw or "")
+    match = EXEC_ARG_RE.search(text)
+    if match:
+        command = match.group(2).replace('\\"', '"').replace("\\n", " ")
+        return f"exec: {_first_line(command)}"
+    if re.search(r"\btools\.|\bawait\b|=>|\bfunction\b", text):
+        return "exec"
+    return f"exec: {_first_line(text)}"
 
 
 def _first_line(text):
