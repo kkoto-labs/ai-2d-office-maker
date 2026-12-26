@@ -350,6 +350,7 @@ def validate(cfg):
         "workspaces": workspaces,
         "agents": agents,
         "subagents": subagents,
+        "monitor": _validate_monitor(cfg.get("monitor")),
     }
     result["departments"] = _validate_departments(cfg.get("departments"), result)
     return result
@@ -492,6 +493,54 @@ def _clean_text(value, label):
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
         raise ConfigError(f"{label}に使用できない文字が含まれています。")
     return text
+
+
+# ハーネスの動作監視の設定。office.json に無ければこの値で動く。
+MONITOR_DEFAULTS = {
+    # 状態が変わらないまま、この分数が過ぎたら「無反応」として知らせる。
+    "stall_minutes": 5,
+    # Bash などコマンド実行中は正当に長くかかるので、別に長めの閾値を持つ。
+    "stall_run_minutes": 15,
+    # 要対応が増えたときにブラウザのデスクトップ通知を出すか。
+    "desktop_notify": False,
+    # コンテキスト上限（トークン）。モデル名に [1m] が付くものは100万で数える。
+    "context_limit": 200000,
+}
+
+_MONITOR_RANGES = {
+    "stall_minutes": (1, 240),
+    "stall_run_minutes": (1, 720),
+    "context_limit": (10000, 10_000_000),
+}
+
+
+def monitor_settings(cfg):
+    """監視の設定を、既定値で埋めた形で返す。"""
+    raw = cfg.get("monitor") if isinstance(cfg, dict) else None
+    try:
+        return _validate_monitor(raw)
+    except ConfigError:
+        return dict(MONITOR_DEFAULTS)
+
+
+def _validate_monitor(raw):
+    if raw is None:
+        return dict(MONITOR_DEFAULTS)
+    if not isinstance(raw, dict):
+        raise ConfigError("監視の設定の形式が不正です。")
+    result = dict(MONITOR_DEFAULTS)
+    for key, (low, high) in _MONITOR_RANGES.items():
+        if key not in raw:
+            continue
+        value = raw[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(f"監視の設定 {key} は数値で指定してください。")
+        if not low <= value <= high:
+            raise ConfigError(f"監視の設定 {key} は {low}〜{high} の範囲で指定してください。")
+        result[key] = int(value)
+    if "desktop_notify" in raw:
+        result["desktop_notify"] = bool(raw["desktop_notify"])
+    return result
 
 
 def save(cfg):
