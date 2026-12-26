@@ -19,14 +19,28 @@ SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".claude", "settings.json"
 BACKUP_PATH = os.path.join(BASE_DIR, "state", "settings.json.bak")
 FLAG = "--office-monitor"
 
+# Codex も同じ形（イベント → matcher → handler）のフックを ~/.codex/hooks.json で持つ。
+# https://learn.chatgpt.com/docs/hooks （2026-12-26確認）。ただし Codex は、書き足した
+# フックを人が /hooks で確認して「信頼」するまで動かさない。
+CODEX_HOOKS_PATH = os.path.join(
+    os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex"), "hooks.json")
+CODEX_BACKUP_PATH = os.path.join(BASE_DIR, "state", "codex-hooks.json.bak")
+CODEX_EVENTS = [
+    ("SessionStart", None), ("SessionEnd", None), ("UserPromptSubmit", None),
+    ("PreToolUse", "*"), ("PostToolUse", "*"), ("PermissionRequest", "*"),
+    ("Stop", None), ("Interrupt", None), ("SubagentStart", None), ("SubagentStop", None),
+    ("PreCompact", None), ("PostCompact", None),
+]
+
 
 class GlobalHooksError(Exception):
     pass
 
 
-def hook_command():
+def hook_command(harness="claude"):
     script = os.path.join(BASE_DIR, "hooks", "update_state.py").replace("\\", "/")
-    return f'"{sys.executable}" "{script}" {FLAG}'
+    extra = " --codex" if harness == "codex" else ""
+    return f'"{sys.executable}" "{script}" {FLAG}{extra}'
 
 
 def _is_ours(group):
@@ -70,14 +84,14 @@ def status(path=SETTINGS_PATH):
     return {"enabled": enabled, "path": path}
 
 
-def enable(events, path=SETTINGS_PATH, backup_path=BACKUP_PATH):
+def enable(events, path=SETTINGS_PATH, backup_path=BACKUP_PATH, harness="claude"):
     """events（(イベント名, matcher) の並び）ぶんのフックを足す。既にあれば入れ直す。"""
     data = _load(path)
     if os.path.exists(path):
         os.makedirs(os.path.dirname(backup_path), exist_ok=True)
         shutil.copyfile(path, backup_path)
     hooks = _strip(data.get("hooks"))
-    command = hook_command()
+    command = hook_command(harness)
     for event, matcher in events:
         group = {"hooks": [{"type": "command", "command": command}]}
         if matcher:

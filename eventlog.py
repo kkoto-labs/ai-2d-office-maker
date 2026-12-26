@@ -61,7 +61,7 @@ def _clip(value, limit):
 def make_record(*, event, source, agent=None, session_id=None, tool_name=None,
                 tool_use_id=None, summary="", extra=None, agent_type=None,
                 subagent_id=None, notification_type=None, duration_ms=None,
-                ts=None):
+                ts=None, harness=None):
     """1行分の記録を作る。値の切り詰めはここに集める。"""
     record = {
         "ts": int((ts if ts is not None else time.time()) * 1000),
@@ -78,6 +78,8 @@ def make_record(*, event, source, agent=None, session_id=None, tool_name=None,
         "notification_type": notification_type,
         "extra": _clip(extra, EXTRA_LEN),
         "duration_ms": duration_ms,
+        # どのエージェントのハーネスか（"claude" / "codex"）。無ければ claude。
+        "harness": harness if harness and harness != "claude" else None,
     }
     record.update({k: v for k, v in optional.items() if v not in (None, "")})
     return record

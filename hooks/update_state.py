@@ -283,6 +283,7 @@ def context_settings():
 def main():
     data = load_stdin()
     from_global = GLOBAL_FLAG in sys.argv[1:]
+    harness = "codex" if "--codex" in sys.argv[1:] else "claude"
     agent_id = resolve_agent(data)
     event = data.get("hook_event_name", "")
     state, detail, activity = build_update(data)
@@ -292,7 +293,10 @@ def main():
             # オフィスのセッション。--settings のフックが同じイベントを書くので何もしない。
             return
         # 管理外のセッション。キャラは無いので、時系列とロビーの状態だけを残す。
-        eventlog.append(event_record(data, None, "hook"))
+        record = event_record(data, None, "hook")
+        if harness == "codex":
+            record["harness"] = "codex"
+        eventlog.append(record)
         if state is not None:
             note_hooked_session(data, state, detail)
         return

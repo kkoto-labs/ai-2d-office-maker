@@ -539,7 +539,8 @@ class Handler(SimpleHTTPRequestHandler):
             self.handle_get_skills()
             return
         if route == "/api/monitor/global-hooks":
-            self.send_json(200, globalhooks.status())
+            self.send_json(200, {"claude": globalhooks.status(),
+                                 "codex": globalhooks.status(globalhooks.CODEX_HOOKS_PATH)})
             return
         super().do_GET()
 
@@ -582,6 +583,13 @@ class Handler(SimpleHTTPRequestHandler):
                     return
                 # 管理外のセッションに --add-dir が渡されているかは外から分からない。
                 cwd, add_dirs = guest["cwd"], []
+                if guest.get("harness") == "codex":
+                    found = skills.discover_codex(cwd)
+                    events = eventlog.read_since(0, session=session_id, limit=0)
+                    self.send_json(200, {"cwd": cwd, "add_dirs": [], "harness": "codex",
+                                         "skills": found,
+                                         "used": skills.count_codex_skill_reads(events, found)})
+                    return
             else:
                 self.send_json(400, {"error": "agent か session を指定してください。"})
                 return
@@ -600,13 +608,25 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_json(200, {"cwd": cwd, "add_dirs": add_dirs, "skills": found, "used": used})
 
     def handle_global_hooks(self):
-        """全体フック（~/.claude/settings.json）の足し外し。{"enabled": true|false}"""
+        """全体フックの足し外し。{"enabled": true|false, "target": "claude"|"codex"}
+
+        claude は ~/.claude/settings.json、codex は ~/.codex/hooks.json に書く。
+        """
         payload = self.read_json()
-        if not isinstance(payload.get("enabled"), bool):
-            self.send_json(400, {"error": "enabled を true か false で指定してください。"})
+        target = payload.get("target") or "claude"
+        if not isinstance(payload.get("enabled"), bool) or target not in ("claude", "codex"):
+            self.send_json(400, {"error": "enabled を true か false で、target を claude か codex で指定してください。"})
             return
         try:
-            if payload["enabled"]:
+            if target == "codex":
+                path = globalhooks.CODEX_HOOKS_PATH
+                if payload["enabled"]:
+                    result = globalhooks.enable(globalhooks.CODEX_EVENTS, path=path,
+                                                backup_path=globalhooks.CODEX_BACKUP_PATH,
+                                                harness="codex")
+                else:
+                    result = globalhooks.disable(path=path)
+            elif payload["enabled"]:
                 result = globalhooks.enable(HOOK_EVENTS)
             else:
                 result = globalhooks.disable()

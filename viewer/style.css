@@ -1520,3 +1520,16 @@ label.check { display: flex; gap: 8px; align-items: center; font-size: 13px; col
   color: #a9b4c4;
 }
 .skill-tag.used { background: #1f4d31; color: #b6f0c9; }
+
+.harness-tag {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 0 5px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: bold;
+  vertical-align: 1px;
+}
+.harness-tag.claude { background: #4a2f22; color: #ffb38a; }
+.harness-tag.codex { background: #1f3346; color: #9fd3ff; }
+.skill-tag.off { background: #4a2228; color: #ffb3bd; }

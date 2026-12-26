@@ -134,6 +134,15 @@ Claude Codeのフック仕様（https://code.claude.com/docs/en/hooks 、2026-12
 - 使用回数は時系列の `Skill` ツールの呼び出しから数える
 - 出せないもの: Claude Code に組み込みのスキル（ファイルが無い）、入れ子のスキル（そのフォルダを触ったときに初めて読まれる）、ロビーのセッションに渡された `--add-dir`
 
+## 追加: Codex（2026-12-26 KAI要望）
+
+ClaudeとCodexの動きを同じ画面で見たい。Codex CLI も1セッションを1つの jsonl（`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`）に書き続けるので、ロビーと同じ方法で読む。
+
+- `codexlog.py` が記録を Claude と同じイベント名に読み替える（`function_call` / `custom_tool_call` → PreToolUse、出力の `exit_code` が0以外 → PostToolUseFailure、承認を断った出力 → PermissionDenied、`exec_approval_request` → PermissionRequest、`task_complete` → Stop、`turn_aborted` → Interrupt、`compacted` → PostCompact、`token_count` → コンテキスト使用量）
+- ロビーでは「Claude」「Codex」の札で見分ける。タイムラインも同じ欄に並ぶ
+- スキル一覧は Codex の読み込み元（https://learn.chatgpt.com/docs/build-skills ）: 作業フォルダから repo ルートまでの `.agents/skills`、`~/.agents/skills`、`~/.codex/skills`（旧）と同梱の `.system`。`config.toml` の `[[skills.config]] enabled = false` は「無効」と出す。Codex はスキルを使うとき SKILL.md をシェルで読むので、その読み取りを使用回数とする
+- 任意で `~/.codex/hooks.json` にフックを足せる（https://learn.chatgpt.com/docs/hooks ）。Codex は書き足したフックを `/hooks` で信頼するまで動かさないので、ONにしたあと一度 Codex で `/hooks` を開く
+
 ## 5. クラウドのClaude（今回は対象外）
 
 claude.ai のクラウドセッションやこのプロジェクトのスレッドは、PCの `.claude/settings.local.json` のフックが動かないため映らない。映すには、クラウド側のフックからHubStation（Cloudflare Workers）へイベントを送り、PCのオフィスがそれを読む形が要る。認証と送信先の公開範囲を決める必要があるので、別の設計書で扱う。
@@ -147,6 +156,7 @@ claude.ai のクラウドセッションやこのプロジェクトのスレッ�
 - 新規 `transcript.py`: 会話ログの読み方（使用量、差分読み込み、イベントへの読み替え）を1か所に集める
 - 新規 `globalhooks.py`: 全体設定へのフックの足し外し
 - 新規 `skills.py`: セッションが認識しているスキルの組み立て
+- 新規 `codexlog.py`: Codex の会話ログの読み方
 - `viewer/app.js` / `index.html` / `style.css`: 要対応バー、状態アイコン、タイムライン、ゲージ
 - `officeconfig.py` と設定画面: 無反応の閾値、デスクトップ通知のON/OFF
 - `.gitignore`: `state/events*.jsonl`

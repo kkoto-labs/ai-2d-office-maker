@@ -1334,11 +1334,16 @@ function renderMonitorEditor(el) {
     </section>
     <section class="edit-section">
       <h3>ターミナル・デスクトップアプリのセッション</h3>
-      <p class="hint">オフィスの外で開いた claude は、会話ログから様子を読み取ってロビーに出しています。
+      <p class="hint">オフィスの外で開いた Claude Code と Codex は、会話ログから様子を読み取ってロビーに出しています。
       この方法では、権限の確認待ちとコマンドの実行中を見分けられません。</p>
-      <label class="check"><input type="checkbox" id="global-hooks-toggle" disabled />
-        全体設定にフックを足して、確実に監視する</label>
-      <p class="hint" id="global-hooks-status">確認中...</p>
+      <label class="check"><input type="checkbox" data-hooks-target="claude" disabled />
+        Claude Code: 全体設定にフックを足して、確実に監視する</label>
+      <p class="hint" data-hooks-status="claude">確認中...</p>
+      <label class="check"><input type="checkbox" data-hooks-target="codex" disabled />
+        Codex: <code>~/.codex/hooks.json</code> にフックを足して、確実に監視する</label>
+      <p class="hint" data-hooks-status="codex">確認中...</p>
+      <p class="hint">Codex は書き足したフックを、Codex の中で <code>/hooks</code> を開いて「信頼」するまで動かしません。
+      ONにしたら一度 Codex で <code>/hooks</code> を開いてください。それまでは会話ログからの読み取りで監視します。</p>
       <p class="warn">ONにすると <code>~/.claude/settings.json</code> に監視用のフックを書き足します。
       すべての Claude Code セッションで、ツールを使うたびに小さなスクリプトが動きます。
       OFFにすると、オフィスが足した項目だけを取り除きます（元のファイルは state/ に控えます）。
@@ -1366,45 +1371,46 @@ function renderMonitorEditor(el) {
 }
 
 async function wireGlobalHooks(el) {
-  const toggle = el.querySelector("#global-hooks-toggle");
-  const status = el.querySelector("#global-hooks-status");
-  const show = (data) => {
-    toggle.checked = !!data.enabled;
-    toggle.disabled = !!data.error;
-    status.textContent = data.error
-      ? `設定ファイルを読めません: ${data.error}`
-      : (data.enabled ? `ON（${data.path}）` : "OFF");
-  };
+  let data;
   try {
     const res = await fetch("/api/monitor/global-hooks", { cache: "no-store" });
-    show(await res.json());
+    data = await res.json();
   } catch (e) {
-    status.textContent = `確認できません: ${e.message}`;
+    for (const status of el.querySelectorAll("[data-hooks-status]")) {
+      status.textContent = `確認できません: ${e.message}`;
+    }
     return;
   }
-  toggle.addEventListener("change", async () => {
-    toggle.disabled = true;
-    status.textContent = "反映中...";
-    try {
-      const res = await fetch("/api/monitor/global-hooks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: toggle.checked }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        status.textContent = data.error || `失敗しました (${res.status})`;
+  for (const toggle of el.querySelectorAll("[data-hooks-target]")) {
+    const target = toggle.dataset.hooksTarget;
+    const status = el.querySelector(`[data-hooks-status="${target}"]`);
+    const show = (info) => {
+      toggle.checked = !!info.enabled;
+      toggle.disabled = !!info.error;
+      status.textContent = info.error
+        ? `設定ファイルを読めません: ${info.error}`
+        : (info.enabled ? `ON（${info.path}）` : "OFF");
+    };
+    show(data[target] || {});
+    toggle.addEventListener("change", async () => {
+      toggle.disabled = true;
+      status.textContent = "反映中...";
+      try {
+        const res = await fetch("/api/monitor/global-hooks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: toggle.checked, target }),
+        });
+        const result = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(result.error || `失敗しました (${res.status})`);
+        show(result);
+      } catch (e) {
+        status.textContent = e.message;
         toggle.checked = !toggle.checked;
         toggle.disabled = false;
-        return;
       }
-      show(data);
-    } catch (e) {
-      status.textContent = `失敗しました: ${e.message}`;
-      toggle.checked = !toggle.checked;
-      toggle.disabled = false;
-    }
-  });
+    });
+  }
 }
 
 function addAgent() {

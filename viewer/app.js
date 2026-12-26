@@ -403,7 +403,7 @@ function renderGuests(guests) {
   }
 
   // 中身が変わったときだけ描き直す。毎秒作り直すとアニメーションが途切れる。
-  const key = entries.map((g) => `${g.session}:${g.state}:${g.detail}:${contextPercent(g.context)}`).sort().join("|");
+  const key = entries.map((g) => `${g.session}:${g.harness}:${g.state}:${g.detail}:${contextPercent(g.context)}`).sort().join("|");
   if (lastRenderedGuestKey.key === key) return;
   lastRenderedGuestKey.key = key;
 
@@ -416,7 +416,7 @@ function renderGuests(guests) {
     el.innerHTML = `
       <div class="guest-sprite" style="background-image: url('assets/characters/${guestSprite(guest.session)}')"></div>
       <div class="guest-text">
-        <span class="guest-name">${escapeHtml(guest.folder)}</span>
+        <span class="guest-name"><span class="harness-tag ${guest.harness === "codex" ? "codex" : "claude"}">${guest.harness === "codex" ? "Codex" : "Claude"}</span>${escapeHtml(guest.folder)}</span>
         <span class="guest-detail">${escapeHtml(STATE_LABEL[guest.state] || guest.state)}・${escapeHtml(guest.detail)}</span>
         ${contextGaugeHtml(guest.context)}
       </div>`;
@@ -426,7 +426,7 @@ function renderGuests(guests) {
     skillsButton.className = "guest-adopt";
     skillsButton.textContent = "スキル";
     skillsButton.dataset.skillsSession = guest.session;
-    skillsButton.dataset.skillsLabel = guest.folder;
+    skillsButton.dataset.skillsLabel = `${guest.harness === "codex" ? "Codex" : "Claude"}: ${guest.folder}`;
     el.appendChild(skillsButton);
     el.appendChild(adoptButton(guest));
     list.appendChild(el);
@@ -918,7 +918,7 @@ function renderAttention(agentsData, guests) {
   for (const guest of Object.values(guests)) {
     if (ATTENTION_STATES.has(guest.state)) {
       items.push({ key: `g:${guest.session}:${guest.state}`, kind: guest.state,
-                   name: `ロビー: ${guest.folder}`, detail: guest.detail, workspace: null });
+                   name: `${guest.harness === "codex" ? "Codex" : "ロビー"}: ${guest.folder}`, detail: guest.detail, workspace: null });
     }
   }
 
@@ -1003,7 +1003,8 @@ function eventWho(ev) {
     return { key: `a:${ev.agent}`, label: agent ? agent.name : ev.agent };
   }
   const short = (ev.session || "").slice(0, 8);
-  return { key: `s:${ev.session}`, label: `ロビー ${short}` };
+  const name = ev.harness === "codex" ? "Codex" : "ロビー";
+  return { key: `s:${ev.session}`, label: `${name} ${short}` };
 }
 
 function formatDuration(ms) {
@@ -1080,7 +1081,7 @@ function setupTimeline() {
 // スキル一覧
 // --------------------------------------------------------------------------
 
-const SKILL_SOURCE_ORDER = ["managed", "personal", "synced", "project", "added", "plugin"];
+const SKILL_SOURCE_ORDER = ["managed", "admin", "personal", "legacy", "synced", "project", "added", "plugin", "system"];
 
 async function openSkills(query, label) {
   const modal = document.getElementById("skills-modal");
@@ -1116,6 +1117,7 @@ function skillsHtml(data) {
       const tags = [
         s.kind === "command" ? `<span class="skill-tag">コマンド</span>` : "",
         !s.model_invocable ? `<span class="skill-tag" title="Claudeは自分の判断では使わず、/名前 で呼んだときだけ動く">手動のみ</span>` : "",
+        s.enabled === false ? `<span class="skill-tag off" title="~/.codex/config.toml で無効にされています">無効</span>` : "",
         count ? `<span class="skill-tag used">使用 ${count}回</span>` : "",
       ].join("");
       return `<li class="skill-row${count ? " used" : ""}" title="${escapeHtml(s.path)}">
@@ -1129,8 +1131,11 @@ function skillsHtml(data) {
   const dirs = [data.cwd, ...(data.add_dirs || [])].map((d) => `<code>${escapeHtml(d)}</code>`).join("、");
   return `<p class="hint">作業フォルダ: ${dirs}。全${data.skills.length}件。</p>
     ${sections || `<p class="hint">スキルは見つかりませんでした。</p>`}
-    <p class="hint">ファイルから組み立てた一覧です。Claude Code に組み込みのスキル（/doctor など）と、
-    サブフォルダを触ったときに読まれる入れ子のスキルは含みません。「使用」はこのオフィスが記録した呼び出し回数です。</p>`;
+    ${data.harness === "codex"
+      ? `<p class="hint">Codex の読み込み元（.agents/skills など）から組み立てた一覧です。「使用」は SKILL.md を読んだ回数です
+        （Codex はスキルを使うときにこのファイルを開きます）。</p>`
+      : `<p class="hint">ファイルから組み立てた一覧です。Claude Code に組み込みのスキル（/doctor など）と、
+        サブフォルダを触ったときに読まれる入れ子のスキルは含みません。「使用」はこのオフィスが記録した呼び出し回数です。</p>`}`;
 }
 
 function setupSkills() {

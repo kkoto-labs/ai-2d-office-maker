@@ -15,6 +15,7 @@ import os
 import time
 from datetime import datetime
 
+import codexlog
 import eventlog
 import officeconfig
 import transcript
@@ -118,7 +119,61 @@ def scan_with_events(exclude_sessions=(), now=None, collect_events=True):
                 info["context"] = dict(tracker.context)
                 info["context"]["limit"] = transcript.context_limit(
                     tracker.context.get("model"), _context_limit())
+            info["harness"] = "claude"
             found[session_id] = info
+
+    for session_id, path in codexlog.iter_recent_files(now, ACTIVE_WINDOW):
+        if session_id in exclude_sessions:
+            continue
+        seen.add(session_id)
+        hooked = _hooked_state(session_id)
+        tracker = _TRACKERS.setdefault(session_id, _Tracker())
+        codex = tracker.codex
+        if not codex.get("cwd"):
+            for record in codexlog.read_head(path):
+                codexlog.record_events(record, codex)
+        key = f"codex:{session_id}"
+        if key not in offsets or not collect_events:
+            try:
+                start = max(0, os.path.getsize(path) - transcript.TAIL_BYTES)
+            except OSError:
+                continue
+            offsets.setdefault(key, start)
+        records, next_offset = transcript.read_from(path, offsets[key])
+        if collect_events:
+            offsets[key] = next_offset
+        for record in records:
+            for item in codexlog.record_events(record, codex):
+                tracker.observe(item, now)
+                if hooked is None and collect_events:
+                    events.append(eventlog.make_record(
+                        source="scan", session_id=session_id, ts=_record_ts(record, now),
+                        harness="codex", **item))
+        if not collect_events:
+            offsets.pop(key, None)
+
+        state, detail = tracker.attention(now)
+        last_state, last_detail = tracker.last or ("idle", "待機中")
+        cwd = codex.get("cwd") or ""
+        info = {
+            "session": session_id,
+            "short": session_id[:8],
+            "folder": os.path.basename(cwd.replace("\\", "/").rstrip("/")) or "不明",
+            "cwd": cwd,
+            "state": state or last_state,
+            "detail": detail or last_detail,
+            "updated_at": os.path.getmtime(path),
+            "harness": "codex",
+            "model": codex.get("model"),
+        }
+        if hooked is not None and hooked.get("updated_at", 0) >= info["updated_at"] - 5:
+            info["state"] = hooked.get("state") or info["state"]
+            info["detail"] = hooked.get("detail") or info["detail"]
+            info["hooked"] = True
+        if codex.get("context"):
+            info["context"] = dict(codex["context"])
+            info["context"]["limit"] = info["context"].get("limit") or _context_limit()
+        found[session_id] = info
 
     if collect_events:
         # 見張りから外れたセッションの位置も、また動き出したときに途中から
@@ -147,12 +202,27 @@ class _Tracker:
         self.pending = {}
         self.context = None
         self.problem = None  # (状態, 説明)。次の動きがあれば消える
+        self.last = None  # 最後の動きから見た (状態, 説明)。Codex の一覧表示に使う
+        self.codex = {}  # Codex の会話ログの持ち回り（cwd・モデル・使用量）
 
     def observe(self, item, now):
         event = item.get("event")
         tool_use_id = item.get("tool_use_id")
         if item.get("agent_type"):
             # サブエージェントの動きは親の状態を決めない（時系列には残る）。
+            return
+        summary = (item.get("summary") or "")[:DETAIL_LEN]
+        self.last = {
+            "PreToolUse": ("working", summary), "PostToolUse": ("working", summary),
+            "UserPromptSubmit": ("thinking", summary), "Stop": ("reporting", summary),
+            "Interrupt": ("idle", "中断されました"), "PostCompact": ("working", summary),
+            "PermissionRequest": ("waiting", summary),
+        }.get(event, self.last)
+        if event == "PermissionRequest":
+            self.problem = ("waiting", summary)
+            return
+        if event == "StopFailure":
+            self.problem = ("error", summary)
             return
         if event == "PreToolUse":
             self.pending[tool_use_id] = (now, item.get("summary", ""))

@@ -290,3 +290,88 @@ def discover(cwd, add_dirs=(), plugins_dir=None):
         offer(entry, namespace_on_clash="anthropic-skills")
 
     return sorted(ordered, key=lambda e: e["invoke"])
+
+
+# --- Codex --------------------------------------------------------------------
+# 読み込み元は https://learn.chatgpt.com/docs/build-skills （2026-12-26確認）。
+# 作業フォルダから repo ルートまでの .agents/skills、個人の ~/.agents/skills、
+# 管理者の /etc/codex/skills、Codex に同梱のスキル（~/.codex/skills/.system）。
+# 同名でも統合されず両方が並ぶ。呼び出しは $名前。
+
+CODEX_SOURCE_LABEL = {
+    "project": "プロジェクト（.agents）",
+    "personal": "個人（~/.agents）",
+    "legacy": "個人（~/.codex・旧）",
+    "admin": "管理者",
+    "system": "Codex同梱",
+}
+
+
+def _codex_home():
+    return os.environ.get("CODEX_HOME") or os.path.join(os.path.dirname(HOME_CLAUDE), ".codex")
+
+
+def codex_disabled(codex_home=None):
+    """~/.codex/config.toml の [[skills.config]] で enabled = false のもの（名前とパス）。"""
+    path = os.path.join(codex_home or _codex_home(), "config.toml")
+    try:
+        import tomllib
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except Exception:
+        return set(), set()
+    entries = ((data.get("skills") or {}).get("config") or []) if isinstance(data, dict) else []
+    names, paths = set(), set()
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or entry.get("enabled", True):
+            continue
+        if entry.get("name"):
+            names.add(entry["name"])
+        if entry.get("path"):
+            paths.add(os.path.normcase(os.path.abspath(entry["path"])))
+    return names, paths
+
+
+def discover_codex(cwd):
+    """cwd で動く Codex のセッションが認識しているスキル。"""
+    home = os.path.dirname(HOME_CLAUDE)
+    found = []
+
+    def add(skills_dir, source, origin=""):
+        for entry in _skills_in(skills_dir, source, origin):
+            fields = read_frontmatter(entry["path"])
+            name = fields.get("name") or entry["name"]
+            entry.update({"name": name, "invoke": f"${name}",
+                          "source_label": CODEX_SOURCE_LABEL.get(source, source),
+                          "folder": os.path.basename(os.path.dirname(entry["path"]))})
+            found.append(entry)
+
+    if cwd:
+        for directory in project_dirs(cwd):
+            add(os.path.join(directory, ".agents", "skills"), "project", origin=directory)
+    add(os.path.join(home, ".agents", "skills"), "personal")
+    add(os.path.join(_codex_home(), "skills"), "legacy")
+    add(os.path.join(_codex_home(), "skills", ".system"), "system")
+    if not sys.platform.startswith("win"):
+        add("/etc/codex/skills", "admin")
+
+    names, paths = codex_disabled()
+    for entry in found:
+        entry["enabled"] = not (entry["name"] in names
+                                or os.path.normcase(os.path.abspath(entry["path"])) in paths)
+    return sorted(found, key=lambda e: e["invoke"])
+
+
+def count_codex_skill_reads(events, skills_found):
+    """Codex はスキルを使うとき SKILL.md をシェルで読む。その読み取りを使用回数として数える。"""
+    used = {}
+    for event in events:
+        if event.get("event") != "PreToolUse":
+            continue
+        summary = (event.get("summary") or "").replace("\\", "/")
+        if "SKILL.md" not in summary:
+            continue
+        for skill in skills_found:
+            if f"/{skill.get('folder', skill['name'])}/SKILL.md" in summary:
+                used[skill["name"]] = used.get(skill["name"], 0) + 1
+    return used
